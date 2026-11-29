@@ -10,8 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - **Inline physics renaming.** Double-click a rigid body or joint’s Name cell
-  or press F2 to edit its PMX Local Name. The inspector, filtered rows and joint
-  body labels follow the edit and Maya undo/redo.
+  or press F2 to edit its PMX Local Name. The editor fills the cell so the name
+  stays legible. The inspector, filtered rows and joint body labels follow the
+  edit and Maya undo/redo.
 
 - **Simpler solver lifecycle:** the solver keeps ownership of its world during
   playback. One frame routine replaces three transition helpers, removes repeated

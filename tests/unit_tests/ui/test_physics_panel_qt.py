@@ -578,6 +578,22 @@ class TestInlineRename(_PanelTestBase):
         self.panel.show()
         QApplication.processEvents()
 
+    def test_double_click_editor_fills_the_name_cell(self) -> None:
+        tree = self.panel.tree
+        self.panel.syncSelection([self.body.node])
+        index = tree.indexFromItem(tree.currentItem(), pp.NAME_COLUMN)
+        cell = tree.visualRect(index)
+        editor = _edit_name(self.panel, double_click=True)
+        self.assertEqual(editor.geometry(), cell)
+        self.assertEqual(tree.visualRect(index), cell)
+
+        option = QtWidgets.QStyleOptionFrame()
+        editor.initStyleOption(option)
+        contents = editor.style().subElementRect(
+            QtWidgets.QStyle.SubElement.SE_LineEditContents, option, editor
+        )
+        self.assertGreaterEqual(contents.height(), editor.fontMetrics().height())
+
     def test_editor_uses_stored_name_and_only_submits_changed_names(self) -> None:
         edits = []
         self.panel.attributeEdited.connect(lambda *args: edits.append(args))

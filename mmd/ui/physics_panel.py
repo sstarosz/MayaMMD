@@ -774,6 +774,10 @@ class _LocalNameDelegate(QtWidgets.QStyledItemDelegate):
         editor.setPlaceholderText("Local Name")
         return editor
 
+    def updateEditorGeometry(self, editor, option, index) -> None:
+        # The tree's item padding is for display text. The line edit has its own.
+        editor.setGeometry(option.rect)
+
     def setEditorData(self, editor, index) -> None:
         editor.setText(index.data(_LocalNameRole))
         editor.selectAll()
