@@ -71,6 +71,7 @@ SEPARATOR_COLOR = "#454545"
 COLUMNS = ("#", "Name", "Detail")
 INDEX_COLUMN = 0
 """The ``#`` column: PMX index, width fixed to the widest index."""
+NAME_COLUMN = 1
 DEFAULT_INDEX_WIDTH = 48
 DEFAULT_NAME_WIDTH = 170
 DEFAULT_DETAIL_WIDTH = 150
@@ -82,6 +83,7 @@ MIN_TREE_HEIGHT = 140
 
 _NodeRole = int(QtCore.Qt.ItemDataRole.UserRole)
 _GuideRole = _NodeRole + 1
+_LocalNameRole = _GuideRole + 1
 
 _STYLESHEET = f"""
     QTreeWidget {{
@@ -664,14 +666,19 @@ class PhysicsInspector(QtWidgets.QWidget):
             joint,
         )
 
-    def update_after_edit(self, source: RigidBodyInfo | JointInfo) -> None:
+    def update_after_edit(
+        self, source: RigidBodyInfo | JointInfo, attribute: str
+    ) -> None:
         """Refresh the values shown for ``source`` after an in-place edit.
 
-        Only the read-only fields are rewritten: every editor keeps its
-        instance, focus and geometry, so a commit does not fight the widget
-        that produced it.
+        The tree can also edit Local Name. Keep its inspector field in sync
+        while preserving focus and the other controls.
         """
         self._header.setText(source.name)
+        if attribute in ("bodyNameLocal", "jointNameLocal"):
+            field = self._sections[0].findChild(QtWidgets.QLineEdit, "Local Name")
+            if field is not None and field.text() != source.name_local:
+                field.setText(source.name_local)
         if isinstance(source, RigidBodyInfo):
             self._update_sections(_BODY_SECTIONS, source)
             self._refresh_group_icons(source)
@@ -755,8 +762,40 @@ class PhysicsInspector(QtWidgets.QWidget):
 # ── Panel ──────────────────────────────────────────────────────────────────
 
 
+class _LocalNameDelegate(QtWidgets.QStyledItemDelegate):
+    """Edit a stored PMX Local Name and let the scene confirm the new label."""
+
+    renameRequested = QtCore.Signal(str, str)
+
+    def createEditor(self, parent, option, index):
+        if index.data(_LocalNameRole) is None:
+            return None
+        editor = QtWidgets.QLineEdit(parent)
+        editor.setPlaceholderText("Local Name")
+        return editor
+
+    def setEditorData(self, editor, index) -> None:
+        editor.setText(index.data(_LocalNameRole))
+        editor.selectAll()
+
+    def setModelData(self, editor, model, index) -> None:
+        if editor.text() != index.data(_LocalNameRole):
+            self.renameRequested.emit(
+                index.siblingAtColumn(INDEX_COLUMN).data(_NodeRole), editor.text()
+            )
+
+
 class _PhysicsTree(QtWidgets.QTreeWidget):
     """Draw disclosure triangles explicitly, independent of Maya's stylesheet."""
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        if event.key() == QtCore.Qt.Key.Key_F2:
+            item = self.currentItem()
+            if item is not None and item.data(NAME_COLUMN, _LocalNameRole) is not None:
+                self.editItem(item, NAME_COLUMN)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def drawBranches(self, painter, rect, index) -> None:
         if not self.model().hasChildren(index):
@@ -790,6 +829,7 @@ class PhysicsPanel(QtWidgets.QWidget):
 
     selectionChanged = QtCore.Signal(str)
     deleteRequested = QtCore.Signal(list)
+    attributeEdited = QtCore.Signal(str, str, object)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -826,6 +866,7 @@ class PhysicsPanel(QtWidgets.QWidget):
         splitter.setChildrenCollapsible(False)
         splitter.addWidget(self._build_list_column())
         self._inspector = PhysicsInspector(self)
+        self._inspector.attributeEdited.connect(self.attributeEdited)
         splitter.addWidget(self._inspector)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
@@ -890,6 +931,9 @@ class PhysicsPanel(QtWidgets.QWidget):
         self._tree = _PhysicsTree(self)
         self._tree.setColumnCount(len(COLUMNS))
         self._tree.setHeaderLabels(list(COLUMNS))
+        self._tree.headerItem().setToolTip(
+            NAME_COLUMN, "Double-click a name or press F2 to edit its PMX Local Name"
+        )
         self._tree.setRootIsDecorated(True)
         self._tree.setIndentation(14)
         self._tree.setUniformRowHeights(True)
@@ -899,8 +943,11 @@ class PhysicsPanel(QtWidgets.QWidget):
             QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
         )
         self._tree.setTextElideMode(QtCore.Qt.TextElideMode.ElideRight)
+        delegate = _LocalNameDelegate(self._tree)
+        delegate.renameRequested.connect(self._request_rename)
+        self._tree.setItemDelegate(delegate)
         self._tree.setEditTriggers(
-            QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers
+            QtWidgets.QAbstractItemView.EditTrigger.DoubleClicked
         )
 
         header = self._tree.header()
@@ -1025,7 +1072,11 @@ class PhysicsPanel(QtWidgets.QWidget):
             if row is not None:
                 self.tabs.setCurrentIndex(int(isinstance(row, JointInfo)))
                 break
-        matches = [index for index in map(self._index_of, nodes) if index is not None]
+        matches = [
+            index
+            for index in map(self._index_of, nodes)
+            if index is not None and not self._items[index].isHidden()
+        ]
         if not matches:
             self._clear_current()
             return
@@ -1056,7 +1107,7 @@ class PhysicsPanel(QtWidgets.QWidget):
             if isinstance(source, RigidBodyInfo)
             else _edited_joint(source, attribute, value)
         )
-        if updated is None:
+        if updated is None or updated == source:
             return
         if isinstance(updated, RigidBodyInfo):
             self._models = tuple(
@@ -1088,13 +1139,14 @@ class PhysicsPanel(QtWidgets.QWidget):
                 if isinstance(updated, RigidBodyInfo)
                 else _joint_row(updated)
             )
-            self._items[index].setText(1, row[1])
+            self._items[index].setData(NAME_COLUMN, _LocalNameRole, updated.name_local)
+            self._items[index].setText(NAME_COLUMN, row[1])
             self._items[index].setText(2, row[2])
             self._items[index].setToolTip(
                 2, _joint_tooltip(updated) if isinstance(updated, JointInfo) else row[2]
             )
         if self._details_node == node:
-            self._inspector.update_after_edit(updated)
+            self._inspector.update_after_edit(updated, attribute)
         regroup = (
             attribute == "bodyGroupId" and self.grouping is Grouping.COLLISION_GROUP
         ) or (attribute == "bodyPhysicsMode" and self.grouping is Grouping.PHYSICS_MODE)
@@ -1233,15 +1285,18 @@ class PhysicsPanel(QtWidgets.QWidget):
                 QtCore.Qt.AlignmentFlag.AlignRight
                 | QtCore.Qt.AlignmentFlag.AlignVCenter,
             )
-            item.setText(1, name)
+            item.setText(NAME_COLUMN, name)
             item.setTextAlignment(
-                1,
+                NAME_COLUMN,
                 QtCore.Qt.AlignmentFlag.AlignLeft
                 | QtCore.Qt.AlignmentFlag.AlignVCenter,
             )
             item.setText(2, detail)
-            item.setToolTip(1, node or name)
+            item.setToolTip(NAME_COLUMN, node or name)
             source = self._info.row_at(node)
+            if source is not None:
+                item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsEditable)
+                item.setData(NAME_COLUMN, _LocalNameRole, source.name_local)
             item.setToolTip(
                 2, _joint_tooltip(source) if isinstance(source, JointInfo) else detail
             )
@@ -1444,6 +1499,14 @@ class PhysicsPanel(QtWidgets.QWidget):
             if any(path and node.startswith(f"{path}|") for path in joint.paths):
                 return joint
         return None
+
+    def _request_rename(self, node: str, name: str) -> None:
+        row = self._info.row_at(node)
+        if row is not None:
+            attribute = (
+                "bodyNameLocal" if isinstance(row, RigidBodyInfo) else "jointNameLocal"
+            )
+            self.attributeEdited.emit(node, attribute, name)
 
     def _request_delete(self) -> None:
         paths = self.selected_paths()

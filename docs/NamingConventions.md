@@ -49,6 +49,18 @@ the solver's `bodyShapes[]` / `jointShapes[]` connections, or by DAG path
 (`cmds.listRelatives(..., fullPath=True)`); the `pmxRigidBodyShape` /
 `pmxRigidBodyJoint` SHAPE names (auto-generated, unique) are also safe.
 
+### Display names in the Physics panel
+
+Double-click a body or joint’s **Name** cell, or select its row and press **F2**,
+to edit its PMX **Local Name**. Press **Enter** to commit or **Escape** to cancel.
+Local Names can contain Unicode, and multiple entries can share a name. The edit
+writes `bodyNameLocal` or `jointNameLocal` on the existing Maya shape.
+
+When Local Name is empty, the tree displays **Universal Name**. If both names
+are empty, it displays `RigidBody_{index}` or `Joint_{index}` using the PMX index.
+In both cases the inline editor opens empty. Edit Universal Name separately in
+the inspector.
+
 ## Why DAG nodes omit the model prefix
 
 Maya resolves nodes by their **long DAG path** (e.g. `|GirlsFrontline_TololoDefault_Root|GirlsFrontline_TololoDefault_Bones|...|Bone_13_InheritCtrl`), so the short name alone is unambiguous — the DAG hierarchy already identifies which model the node belongs to.

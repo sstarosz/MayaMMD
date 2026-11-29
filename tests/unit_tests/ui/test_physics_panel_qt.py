@@ -139,6 +139,34 @@ def _dispose(widget: QtWidgets.QWidget) -> None:
         widget.deleteLater()
 
 
+def _double_click_cell(tree, item, column: int) -> None:
+    pos = tree.visualRect(tree.indexFromItem(item, column)).center()
+    button = QtCore.Qt.MouseButton.LeftButton
+    QtTest.QTest.mouseClick(tree.viewport(), button, pos=pos)
+    QtTest.QTest.mouseDClick(tree.viewport(), button, pos=pos)
+
+
+def _edit_name(
+    panel: PhysicsPanel, *, double_click: bool = False
+) -> QtWidgets.QLineEdit:
+    tree = panel.tree
+    item = tree.currentItem()
+    assert item is not None
+    if double_click:
+        _double_click_cell(tree, item, 1)
+    else:
+        QtTest.QTest.keyClick(tree, QtCore.Qt.Key.Key_F2)
+    editor = tree.indexWidget(tree.indexFromItem(item, 1))
+    assert isinstance(editor, QtWidgets.QLineEdit)
+    return editor
+
+
+def _finish_name(editor, text: str, key=QtCore.Qt.Key.Key_Return) -> None:
+    editor.setText(text)
+    QtTest.QTest.keyClick(editor, key)
+    QApplication.processEvents()
+
+
 class _PanelTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self.panel = PhysicsPanel()
@@ -534,6 +562,90 @@ class TestFilter(_PanelTestBase):
     def test_matches_the_detail_column(self) -> None:
         self.panel.filter_edit.setText("sphere · g1")
         self.assertEqual(self._visible(0), ["knee"])
+
+
+class TestInlineRename(_PanelTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.body = _body(3, "hip", name_local="", name_universal="Hip")
+        self.joint = replace(
+            _joint(7, "link", body_a_node=self.body.node), name_local=""
+        )
+        self.panel.showModel(
+            _info([self.body, _body(8, "左膝")], [self.joint, _joint(9, "左膝")])
+        )
+        self.panel.resize(900, 550)
+        self.panel.show()
+        QApplication.processEvents()
+
+    def test_editor_uses_stored_name_and_only_submits_changed_names(self) -> None:
+        edits = []
+        self.panel.attributeEdited.connect(lambda *args: edits.append(args))
+        self.panel.attributeEdited.connect(self.panel.applyAttributeEdit)
+        for row, attribute, fallback in (
+            (self.body, "bodyNameLocal", "Hip"),
+            (self.joint, "jointNameLocal", "Joint_7"),
+        ):
+            with self.subTest(attribute=attribute):
+                self.panel.syncSelection([row.node])
+                item = self.panel.tree.currentItem()
+                self.assertEqual(item.text(1), fallback)
+                editor = _edit_name(self.panel, double_click=True)
+                self.assertEqual(editor.text(), "")
+                _finish_name(editor, "discard", QtCore.Qt.Key.Key_Escape)
+                _finish_name(_edit_name(self.panel), "")
+                self.assertEqual(edits, [])
+                self.panel.tree.setCurrentItem(item, 2)
+                _finish_name(_edit_name(self.panel), "左膝")
+                self.assertEqual(edits, [(row.node, attribute, "左膝")])
+                self.assertEqual([i.text(1) for i in self.rows(0)], ["左膝", "左膝"])
+                self.assertEqual(self.panel.inspector._header.text(), "左膝")
+                section = self.panel.inspector._sections[0]
+                self.assertEqual(
+                    section.findChild(QtWidgets.QLineEdit, "Local Name").text(), "左膝"
+                )
+                self.assertEqual(
+                    section.findChild(QtWidgets.QLineEdit, "Universal Name").text(),
+                    row.name_universal,
+                )
+                if isinstance(row, RigidBodyInfo):
+                    self.panel.syncSelection([self.joint.node])
+                    self.assertIn("左膝", self.panel.tree.currentItem().text(2))
+                    self.assertIn("左膝", self.panel.inspector.sections["Bodies"][0])
+                    self.panel.syncSelection([row.node])
+                _finish_name(_edit_name(self.panel), "")
+                self.assertEqual(self.panel.tree.currentItem().text(1), fallback)
+                self.assertEqual(self.panel.inspector._header.text(), fallback)
+                edits.clear()
+
+    def test_filter_reapplies_after_a_rename(self) -> None:
+        self.panel.attributeEdited.connect(self.panel.applyAttributeEdit)
+        for row in (self.body, self.joint):
+            with self.subTest(node=row.node):
+                self.panel.syncSelection([row.node])
+                item = self.panel.tree.currentItem()
+                self.panel.filter_edit.setText(item.text(1))
+                _finish_name(_edit_name(self.panel), "renamed")
+                self.assertTrue(item.isHidden())
+                self.assertEqual(self.panel.inspector.title, "")
+                self.panel.filter_edit.clear()
+                self.assertFalse(item.isHidden())
+                self.assertEqual(item.text(1), "renamed")
+
+    def test_headings_indices_and_detail_have_no_editor(self) -> None:
+        tree = self.panel.tree
+        self.panel.grouping_box.setCurrentIndex(1)
+        item = self.rows(0)[0]
+        for column in (0, 2):
+            _double_click_cell(tree, item, column)
+            self.assertIsNone(tree.indexWidget(tree.indexFromItem(item, column)))
+        for heading in (item.parent(), self.groups()[0]):
+            tree.setCurrentItem(heading)
+            QtTest.QTest.keyClick(tree, QtCore.Qt.Key.Key_F2)
+            _double_click_cell(tree, heading, 0)
+            self.assertNotEqual(
+                tree.state(), QtWidgets.QAbstractItemView.State.EditingState
+            )
 
 
 class TestDelete(_PanelTestBase):
@@ -1186,6 +1298,96 @@ class TestToolWidgetWiring(unittest.TestCase):
             write.assert_not_called()
             warning.assert_called_once()
             schedule.assert_called_once()
+
+    def test_rejected_inline_names_are_replaced_by_scene_values(self) -> None:
+        widget = self._make_widget()
+        panel = widget.physics_panel
+        body, joint = _body(0, "hip"), _joint(0, "link")
+        info = _info([body], [joint])
+        for row in (body, joint):
+            for failure in ("locked node", "locked plug", "deleted", "write error"):
+                with self.subTest(node=row.node, failure=failure):
+                    panel.showModel(info)
+                    panel.syncSelection([row.node])
+                    exists = failure != "deleted"
+                    with (
+                        patch.object(tw.cmds, "objExists", return_value=exists),
+                        patch.object(
+                            tw.cmds, "lockNode", return_value=[failure == "locked node"]
+                        ),
+                        patch.object(
+                            tw.cmds,
+                            "getAttr",
+                            side_effect=[failure != "locked plug", row.name],
+                        ),
+                        patch.object(
+                            tw.cmds,
+                            "setAttr",
+                            side_effect=RuntimeError("write rejected"),
+                        ) as write,
+                        patch.object(tw.cmds, "warning") as warning,
+                        patch.object(
+                            tw, "read_physics", return_value=info if exists else _info()
+                        ) as read,
+                        patch.object(
+                            tw.cmds, "ls", return_value=[row.node] if exists else []
+                        ),
+                    ):
+                        _finish_name(_edit_name(panel), "rejected")
+                        QApplication.processEvents()
+                        warning.assert_called_once()
+                        read.assert_called_once()
+                        self.assertEqual(
+                            write.call_count, int(failure == "write error")
+                        )
+                    if exists:
+                        self.assertEqual(panel.tree.currentItem().text(1), row.name)
+                        self.assertEqual(panel.inspector._header.text(), row.name)
+                    else:
+                        self.assertIsNone(panel.tree.currentItem())
+                        self.assertEqual(panel.inspector.title, "")
+
+    def test_undo_and_redo_refresh_inline_names_with_an_active_filter(self) -> None:
+        with patch.object(tw.om.MEventMessage, "addEventCallback") as register:
+            widget = self._make_widget()
+        listeners = dict(call.args[:2] for call in register.call_args_list)
+        widget._physics_scene_timer.setInterval(0)
+        panel = widget.physics_panel
+        body, joint = _body(0, "hip"), _joint(0, "link")
+        original = _info([body], [joint])
+        for row, attr in ((body, "bodyNameLocal"), (joint, "jointNameLocal")):
+            with self.subTest(attribute=attr):
+                panel.filter_edit.clear()
+                panel.showModel(original)
+                panel.syncSelection([row.node])
+                panel.filter_edit.setText(row.name)
+                with (
+                    patch.object(tw.cmds, "objExists", return_value=True),
+                    patch.object(tw.cmds, "lockNode", return_value=[False]),
+                    patch.object(tw.cmds, "getAttr", side_effect=[True, row.name]),
+                    patch.object(tw.cmds, "setAttr") as write,
+                ):
+                    _finish_name(_edit_name(panel), "改名")
+                    write.assert_called_once_with(
+                        f"{row.node}.{attr}", "改名", type="string"
+                    )
+                renamed = replace(
+                    original, bodies=panel.info.bodies, joints=panel.info.joints
+                )
+                with (
+                    patch.object(tw, "read_physics", side_effect=[original, renamed]),
+                    patch.object(tw.cmds, "ls", return_value=[row.node]),
+                ):
+                    listeners["Undo"](None)
+                    QApplication.processEvents()
+                    self.assertEqual(panel.tree.currentItem().text(1), row.name)
+                    self.assertEqual(panel.inspector._header.text(), row.name)
+                    listeners["Redo"](None)
+                    QApplication.processEvents()
+                    self.assertTrue(panel._items[0].isHidden())
+                    self.assertEqual(panel.inspector.title, "")
+                    panel.filter_edit.clear()
+                    self.assertEqual(panel._items[0].text(1), "改名")
 
     def test_bottom_of_panel_and_scroll_handle_remain_reachable(self) -> None:
         widget = self._make_widget()
