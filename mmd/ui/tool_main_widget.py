@@ -271,9 +271,7 @@ class MMMToolWidget(QtWidgets.QWidget):
         # and asks the widget to select or delete.
         self.physics_panel = PhysicsPanel()
         self._physics_edit_refresh_pending = False
-        self.physics_panel.inspector.attributeEdited.connect(
-            self._on_physics_attribute_edited
-        )
+        self.physics_panel.attributeEdited.connect(self._on_physics_attribute_edited)
         self.physics_panel.selectionChanged.connect(self._on_physics_selection_changed)
         self.physics_panel.deleteRequested.connect(self._on_physics_delete_requested)
 
@@ -413,7 +411,7 @@ class MMMToolWidget(QtWidgets.QWidget):
         version does not know must not silently drop every later callback.
         """
         registrations = [
-            (register, node_type)
+            (register, (self._schedule_physics_refresh, node_type))
             for node_type in (
                 "pmxRigidBodyShape",
                 "pmxRigidBodyJoint",
@@ -424,7 +422,7 @@ class MMMToolWidget(QtWidgets.QWidget):
                 om.MDGMessage.addNodeRemovedCallback,
             )
         ] + [
-            (om.MEventMessage.addEventCallback, event)
+            (om.MEventMessage.addEventCallback, (event, self._schedule_physics_refresh))
             for event in (
                 "SceneOpened",
                 "NewSceneOpened",
@@ -433,14 +431,12 @@ class MMMToolWidget(QtWidgets.QWidget):
                 "NameChanged",
             )
         ]
-        for register, argument in registrations:
+        for register, args in registrations:
             try:
-                self._physics_callbacks.append(
-                    register(self._schedule_physics_refresh, argument)
-                )
+                self._physics_callbacks.append(register(*args))
             except (RuntimeError, TypeError, AttributeError) as exc:
                 log.warning(
-                    "Could not register the physics callback for %s: %s", argument, exc
+                    "Could not register the physics callback with %s: %s", args, exc
                 )
 
     def _on_physics_attribute_edited(
@@ -453,6 +449,11 @@ class MMMToolWidget(QtWidgets.QWidget):
                 raise ValueError("Repulsion must be zero or greater.")
             if not cmds.objExists(plug):
                 raise RuntimeError(f"Attribute no longer exists: {plug}")
+            if (
+                attribute in ("bodyNameLocal", "jointNameLocal")
+                and cmds.lockNode(node, query=True, lock=True)[0]
+            ):
+                raise RuntimeError(f"Node is locked: {node}")
             if not cmds.getAttr(plug, settable=True):
                 raise RuntimeError(f"Attribute is locked or connected: {plug}")
             current = cmds.getAttr(plug)
@@ -463,9 +464,8 @@ class MMMToolWidget(QtWidgets.QWidget):
                 # double3, and Maya infers the right type from the plug.
                 cmds.setAttr(plug, *value)
             elif isinstance(value, str):
-                if current == value:
-                    return
-                cmds.setAttr(plug, value, type="string")
+                if current != value:
+                    cmds.setAttr(plug, value, type="string")
             else:
                 if current == value:
                     return
