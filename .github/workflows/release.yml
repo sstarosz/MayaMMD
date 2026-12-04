@@ -83,7 +83,7 @@ jobs:
           lfs: true
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -160,7 +160,7 @@ jobs:
           fetch-depth: 0
           lfs: true
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -217,7 +217,7 @@ jobs:
           fetch-depth: 0
           lfs: true
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -285,7 +285,7 @@ jobs:
           fetch-depth: 0
           lfs: true
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -337,7 +337,7 @@ jobs:
 
       - name: Create Release
         if: steps.check.outputs.found == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: MayaMMD v${{ steps.version.outputs.version }}
           body_path: release_notes.md
