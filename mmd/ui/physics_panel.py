@@ -27,13 +27,25 @@ Maya UI.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from enum import Enum
+from functools import partial
 from typing import Any
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from mmd.maya.physics_draw_modes import (
+    CONNECTED,
+    FAILED,
+    LOCKED,
+    MISSING,
+    REFERENCED,
+    TARGET_BODIES,
+    TARGET_JOINTS,
+    UNREADABLE,
+    DrawModeResult,
+)
 from mmd.maya.rigid_body_info import (
     COLLISION_GROUP_COUNT,
     AxisRange,
@@ -55,6 +67,8 @@ from mmd.ui.physics_controls import (
     PHYSICS_MODE_LABELS,
     _group_icon,
     attribute_control,
+    draw_mode_summary,
+    model_draw_mode_control,
 )
 
 log = logging.getLogger(__name__)
@@ -84,6 +98,8 @@ MIN_TREE_HEIGHT = 140
 _NodeRole = int(QtCore.Qt.ItemDataRole.UserRole)
 _GuideRole = _NodeRole + 1
 _LocalNameRole = _GuideRole + 1
+_RootRole = _LocalNameRole + 1
+"""A model heading carries its root's full DAG path under this role."""
 
 _STYLESHEET = f"""
     QTreeWidget {{
@@ -257,6 +273,53 @@ def _groups(values: Sequence[int]) -> str:
 def _plural(count: int, singular: str, plural: str) -> str:
     """``1 joint`` / ``2 joints``."""
     return f"{count} {singular if count == 1 else plural}"
+
+
+_SKIP_REASON_TEXT = {
+    MISSING: "no longer in the scene",
+    REFERENCED: "in a referenced file (left untouched)",
+    LOCKED: "locked",
+    CONNECTED: "driven by a connection",
+    UNREADABLE: "cannot be read",
+    FAILED: "Maya rejected the write",
+}
+
+
+def draw_mode_result_text(result: DrawModeResult) -> tuple[str, str]:
+    """``(status line, tooltip)`` reporting one finished draw-mode batch.
+
+    The status line stays short (counts and the first skipped names); the
+    tooltip repeats every skip with its full DAG path and reason, and is also
+    what the log receives.
+    """
+    if result.target == TARGET_BODIES:
+        singular, plural = "rigid body", "rigid bodies"
+        labels = BODY_DRAW_MODE_LABELS
+    else:
+        singular, plural = "joint", "joints"
+        labels = JOINT_DRAW_MODE_LABELS
+    mode = labels.get(result.mode, str(result.mode))
+    parts: list[str] = []
+    if result.applied_count:
+        parts.append(
+            f"Applied {mode} to {_plural(result.applied_count, singular, plural)}"
+        )
+    if result.unchanged_count:
+        parts.append(
+            f"{_plural(result.unchanged_count, singular, plural)} already {mode}"
+        )
+    if result.skipped_count:
+        names = ", ".join(f"{row.label} ({row.reason})" for row in result.skipped[:3])
+        if result.skipped_count > 3:
+            names += ", …"
+        parts.append(f"skipped {result.skipped_count}: {names}")
+    if not parts:
+        return (f"No {plural} in this model.", "")
+    tooltip = "\n".join(
+        f"{row.label} — {_SKIP_REASON_TEXT.get(row.reason, row.reason)}: {row.node}"
+        for row in result.skipped
+    )
+    return (" · ".join(parts) + ".", tooltip)
 
 
 # ── Inspector field tables ─────────────────────────────────────────────────
@@ -450,12 +513,15 @@ def _edited_joint(joint: JointInfo, attribute: str, value: object) -> JointInfo 
 LABEL_COLUMN_PADDING = 4
 """Room after the widest label before the value field starts."""
 
+_MODEL_LABELS = ("Body Draw Mode", "Joint Draw Mode")
+"""The model-wide Display rows; their labels join the shared label column."""
+
 
 def _label_column_width(font: QtGui.QFont) -> int:
     """The label column width every section shares.
 
-    Widest label of *both* tables, so switching from a body to a joint never
-    shifts the value fields' left edge.
+    Widest label of *all* tables, so switching from a body to a joint (or to a
+    model's Display controls) never shifts the value fields' left edge.
     """
     metrics = QtGui.QFontMetrics(font)
     labels = [
@@ -464,6 +530,7 @@ def _label_column_width(font: QtGui.QFont) -> int:
         for _, rows in sections
         for name, _ in rows
     ]
+    labels.extend(_MODEL_LABELS)
     return (
         max(metrics.horizontalAdvance(name) for name in labels) + LABEL_COLUMN_PADDING
     )
@@ -505,8 +572,10 @@ class _InspectorSection(QtWidgets.QWidget):
         rows: Sequence[tuple[str, str]],
         parent: QtWidgets.QWidget,
         label_width: int,
-        source: RigidBodyInfo | JointInfo,
-        commit: Callable,
+        source: RigidBodyInfo | JointInfo | None,
+        commit: Callable[[str, object], None] | None,
+        factories: Mapping[str, Callable[[QtWidgets.QWidget], QtWidgets.QWidget | None]]
+        | None = None,
     ) -> None:
         super().__init__(parent)
         layout = QtWidgets.QVBoxLayout(self)
@@ -540,7 +609,13 @@ class _InspectorSection(QtWidgets.QWidget):
             key.setFixedWidth(label_width)
             key.setObjectName("attributeLabel")
             content.addWidget(key, row, 0)
-            control = attribute_control(source, title, name, self.body, commit)
+            factory = factories.get(name) if factories else None
+            if factory is not None:
+                control = factory(self.body)
+            elif source is not None and commit is not None:
+                control = attribute_control(source, title, name, self.body, commit)
+            else:
+                control = None
             if control is None:
                 control = _ValueField(value, self.body)
             control.setObjectName(name)
@@ -575,9 +650,16 @@ class _InspectorSection(QtWidgets.QWidget):
 
 
 class PhysicsInspector(QtWidgets.QWidget):
-    """Attribute controls under a fixed node title and above a scrolling body."""
+    """Attribute controls under a fixed node title and above a scrolling body.
+
+    Signals:
+        attributeEdited: one stored attribute changed by an editor.
+        displayModeRequested: ``(model snapshot, target, mode)`` from the model-wide
+            Display controls; the owner performs the batch write.
+    """
 
     attributeEdited = QtCore.Signal(str, str, object)
+    displayModeRequested = QtCore.Signal(object, str, int)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -594,6 +676,15 @@ class PhysicsInspector(QtWidgets.QWidget):
         self._header.setFont(font)
         self._header.setStyleSheet(f"color: {HEADER_COLOR}; padding: 4px 6px;")
         outer.addWidget(self._header)
+        self._status = QtWidgets.QLabel(self)
+        self._status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self._status.setWordWrap(True)
+        self._status.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred
+        )
+        self._status.setStyleSheet(f"color: {LABEL_COLOR}; padding: 0 6px;")
+        self._status.hide()
+        outer.addWidget(self._status)
         self.scroll_area = QtWidgets.QScrollArea(self)
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
@@ -631,9 +722,26 @@ class PhysicsInspector(QtWidgets.QWidget):
         """The node name shown above the sections (``""`` when empty)."""
         return self._title
 
+    @property
+    def status_text(self) -> str:
+        """The last batch report shown under the title (``""`` when none)."""
+        return self._status.text() if not self._status.isHidden() else ""
+
+    @property
+    def status_tooltip(self) -> str:
+        """The detailed (full paths and reasons) form of the status line."""
+        return self._status.toolTip()
+
+    def showStatus(self, message: str, tooltip: str = "") -> None:
+        """Show one line reporting the last model-wide batch write."""
+        self._status.setText(message)
+        self._status.setToolTip(tooltip)
+        self._status.setVisible(bool(message))
+
     def showMessage(self, message: str) -> None:
         """Show a single greyed-out line (empty state)."""
         self._clear()
+        self._clear_status()
         self._title = ""
         self._header.clear()
         self._header.hide()
@@ -664,6 +772,44 @@ class PhysicsInspector(QtWidgets.QWidget):
                 for title, rows in _JOINT_SECTIONS
             ],
             joint,
+        )
+
+    def showModel(self, info: PhysicsInfo, target: str = TARGET_BODIES) -> None:
+        """Render the active tab's draw-mode control using the entire model."""
+        if not info.root:
+            self.showMessage("")
+            return
+        name, nodes, labels, empty = {
+            TARGET_BODIES: (
+                "Body Draw Mode",
+                info.bodies,
+                BODY_DRAW_MODE_LABELS,
+                "No rigid bodies",
+            ),
+            TARGET_JOINTS: (
+                "Joint Draw Mode",
+                info.joints,
+                JOINT_DRAW_MODE_LABELS,
+                "No joints",
+            ),
+        }[target]
+        summary = draw_mode_summary(
+            [node.draw_mode for node in nodes], labels, empty=empty
+        )
+        factories = {
+            name: partial(
+                model_draw_mode_control,
+                summary=summary,
+                labels=labels,
+                enabled=bool(nodes),
+                commit=partial(self.displayModeRequested.emit, info, target),
+            )
+        }
+        self._render(
+            info.root,
+            [("Display", [(name, summary)])],
+            header=_node_label(info.root),
+            factories=factories,
         )
 
     def update_after_edit(
@@ -720,11 +866,21 @@ class PhysicsInspector(QtWidgets.QWidget):
                 widget.deleteLater()
         self._sections.clear()
 
+    def _clear_status(self) -> None:
+        """Drop the previous batch report; a re-render must not show stale news."""
+        self._status.clear()
+        self._status.setToolTip("")
+        self._status.hide()
+
     def _render(
         self,
         title: str,
         sections: Sequence[tuple[str, Sequence[tuple[str, str]]]],
-        source: RigidBodyInfo | JointInfo,
+        source: RigidBodyInfo | JointInfo | None = None,
+        *,
+        header: str | None = None,
+        factories: Mapping[str, Callable[[QtWidgets.QWidget], QtWidgets.QWidget | None]]
+        | None = None,
     ) -> None:
         same_node = title == self._title
         collapsed = (
@@ -737,11 +893,20 @@ class PhysicsInspector(QtWidgets.QWidget):
         )
         scroll = self.scroll_area.verticalScrollBar().value() if same_node else 0
         self._clear()
+        self._clear_status()
         self._title = title
-        self._header.setText(source.name)
+        header_text = header
+        if header_text is None:
+            header_text = source.name if source is not None else ""
+        self._header.setText(header_text)
         self._header.setToolTip(title)
         self._header.show()
         label_width = _label_column_width(self._body.font())
+        commit = (
+            (lambda attr, value: self.attributeEdited.emit(source.node, attr, value))
+            if source is not None
+            else None
+        )
         for name, rows in sections:
             section = _InspectorSection(
                 name,
@@ -749,7 +914,8 @@ class PhysicsInspector(QtWidgets.QWidget):
                 self._body,
                 label_width,
                 source,
-                lambda attr, value: self.attributeEdited.emit(source.node, attr, value),
+                commit,
+                factories,
             )
             section.header.setChecked(collapsed.get(name, True))
             self._sections.append(section)
@@ -824,16 +990,23 @@ class _PhysicsTree(QtWidgets.QTreeWidget):
 class PhysicsPanel(QtWidgets.QWidget):
     """Scene-wide rigid-body / joint list plus selection-driven inspector.
 
+    A model heading is selectable too: it shows the model-wide Display
+    controls instead of a body or joint, which is where one draw mode is
+    applied to the whole model.
+
     Signals:
         selectionChanged: full DAG path of the picked row's data node
             (``""`` = nothing selected).
         deleteRequested: full DAG paths of the rows to delete (their guide
             transforms, or their data node when there is no guide).
+        displayModeRequested: ``(model snapshot, target, mode)`` from the
+            model-wide Display controls.
     """
 
     selectionChanged = QtCore.Signal(str)
     deleteRequested = QtCore.Signal(list)
     attributeEdited = QtCore.Signal(str, str, object)
+    displayModeRequested = QtCore.Signal(object, str, int)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -845,6 +1018,7 @@ class PhysicsPanel(QtWidgets.QWidget):
         self._groups: list[QtWidgets.QTreeWidgetItem] = []
         self._syncing = False
         self._details_node = ""
+        self._details_root = ""
         self._fitting = False
         # Once the user drags a separator their layout wins: auto-fitting must
         # never undo a deliberate resize.
@@ -871,6 +1045,7 @@ class PhysicsPanel(QtWidgets.QWidget):
         splitter.addWidget(self._build_list_column())
         self._inspector = PhysicsInspector(self)
         self._inspector.attributeEdited.connect(self.attributeEdited)
+        self._inspector.displayModeRequested.connect(self.displayModeRequested.emit)
         splitter.addWidget(self._inspector)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
@@ -1025,6 +1200,12 @@ class PhysicsPanel(QtWidgets.QWidget):
         item = self._tree.currentItem()
         return str(item.data(0, _NodeRole) or "") if item is not None else ""
 
+    @property
+    def selected_root(self) -> str:
+        """Full DAG path of the current model heading, or ``""``."""
+        item = self._tree.currentItem()
+        return str(item.data(0, _RootRole) or "") if item is not None else ""
+
     def selected_paths(self) -> list[str]:
         """Guide (or data node) paths of every selected row, de-duplicated."""
         paths: list[str] = []
@@ -1038,6 +1219,10 @@ class PhysicsPanel(QtWidgets.QWidget):
         """Convenience wrapper for a scene containing one model."""
         self.showScene([info] if info.root else [])
 
+    def showDrawModeResult(self, result: DrawModeResult) -> None:
+        """Report what a model-wide draw-mode batch did, in the inspector."""
+        self._inspector.showStatus(*draw_mode_result_text(result))
+
     def showScene(self, models: Sequence[PhysicsInfo]) -> None:
         """Show every model, preserving browsing state across scene refreshes."""
         self._models = tuple(models)
@@ -1047,8 +1232,9 @@ class PhysicsPanel(QtWidgets.QWidget):
         ):
             self.tabs.setTabText(index, title)
         self._details_node = ""
+        self._details_root = ""
         self._rebuild()
-        if not self.selected_node:
+        if not self.selected_node and not self.selected_root:
             self._inspector.showMessage(self._placeholder())
         self._update_footer()
 
@@ -1180,16 +1366,18 @@ class PhysicsPanel(QtWidgets.QWidget):
         self._tab_states[self._active_tab] = (
             self.selected_node,
             [str(item.data(0, _NodeRole)) for item in self._tree.selectedItems()],
+            self.selected_root,
             self._tree.verticalScrollBar().value(),
             {self._group_key(group): group.isExpanded() for group in self._groups},
         )
         self._active_tab = index
         self._clear_current()
-        self._rebuild()
-        current, selected, scroll, expanded = self._tab_states.get(
-            index, ("", [], 0, {})
+        self._rebuild(preserve_root=False)
+        current, selected, root, scroll, expanded = self._tab_states.get(
+            index, ("", [], "", 0, {})
         )
-        self._select_node(current, emit=False)
+        if not self._select_node(current, emit=False):
+            self._select_root(root, emit=False)
         with QtCore.QSignalBlocker(self._tree):
             for item in self._items:
                 item.setSelected(
@@ -1200,8 +1388,9 @@ class PhysicsPanel(QtWidgets.QWidget):
         self._tree.verticalScrollBar().setValue(scroll)
         self._update_delete_button()
 
-    def _rebuild(self, *_args: object) -> None:
+    def _rebuild(self, *_args: object, preserve_root: bool = True) -> None:
         previous = self.selected_node
+        previous_root = self.selected_root if preserve_root else ""
         selected = {item.data(0, _NodeRole) for item in self._tree.selectedItems()}
         scroll = self._tree.verticalScrollBar().value()
         expanded = {
@@ -1218,7 +1407,10 @@ class PhysicsPanel(QtWidgets.QWidget):
                 if not any(rows for _, rows in buckets):
                     continue
                 root = self._add_heading(
-                    None, model.root.rsplit("|", 1)[-1], strong=True
+                    None,
+                    model.root.rsplit("|", 1)[-1],
+                    strong=True,
+                    root=model.root,
                 )
                 root.setToolTip(0, model.root)
                 self._groups.append(root)
@@ -1233,7 +1425,12 @@ class PhysicsPanel(QtWidgets.QWidget):
         finally:
             self._syncing = False
         self._fit_index_column()
-        if previous and not self._select_node(previous, emit=False):
+        restored = bool(previous) and self._select_node(previous, emit=False)
+        if not restored and previous_root:
+            restored = self._select_root(previous_root, emit=False)
+        if not restored and (previous or previous_root):
+            self._details_node = ""
+            self._details_root = ""
             self._inspector.showMessage(self._placeholder())
         self._apply_filter(self._filter.text())
         with QtCore.QSignalBlocker(self._tree):
@@ -1258,8 +1455,9 @@ class PhysicsPanel(QtWidgets.QWidget):
         title: str,
         *,
         strong: bool,
+        root: str = "",
     ) -> QtWidgets.QTreeWidgetItem:
-        """A "Rigid Bodies" section (``strong``) or a grouping bucket."""
+        """A model heading (``strong``, with ``root``) or a grouping bucket."""
         item = (
             QtWidgets.QTreeWidgetItem(self._tree)
             if parent is None
@@ -1272,6 +1470,8 @@ class PhysicsPanel(QtWidgets.QWidget):
             font = item.font(0)
             font.setBold(True)
             item.setFont(0, font)
+            if root:
+                item.setData(0, _RootRole, root)
         else:
             item.setForeground(0, QtGui.QBrush(QtGui.QColor(LABEL_COLOR)))
         return item
@@ -1426,6 +1626,7 @@ class PhysicsPanel(QtWidgets.QWidget):
             finally:
                 self._syncing = False
         self._details_node = ""
+        self._details_root = ""
         self._inspector.showMessage(self._placeholder())
         self._update_delete_button()
 
@@ -1464,6 +1665,32 @@ class PhysicsPanel(QtWidgets.QWidget):
         self._update_delete_button()
         return True
 
+    def _select_root(self, root: str, emit: bool = True) -> bool:
+        """Make the model heading for ``root`` current; ``False`` when absent."""
+        if not root:
+            return False
+        item = next(
+            (
+                group
+                for group in self._groups
+                if str(group.data(0, _RootRole) or "") == root
+            ),
+            None,
+        )
+        if item is None or item.isHidden():
+            return False
+        self._syncing = not emit
+        try:
+            self._tree.clearSelection()
+            item.setSelected(True)
+            self._tree.setCurrentItem(item)
+        finally:
+            self._syncing = False
+        if not emit:
+            self._show_root_details(root)
+        self._update_delete_button()
+        return True
+
     def _on_current_changed(
         self,
         current: QtWidgets.QTreeWidgetItem | None,
@@ -1471,13 +1698,44 @@ class PhysicsPanel(QtWidgets.QWidget):
     ) -> None:
         if self._syncing:
             return
+        root = str(current.data(0, _RootRole) or "") if current is not None else ""
+        if root and current is not None:
+            # A model heading is not a scene selection: drop any row highlight
+            # (and with it Delete) and show the model-wide Display controls.
+            self._select_only(current)
+            self._show_root_details(root)
+            return
         node = str(current.data(0, _NodeRole) or "") if current is not None else ""
         if node:
             self._show_details(node)
             self.selectionChanged.emit(node)
         elif current is not None:
             self._details_node = ""
+            self._details_root = ""
             self._inspector.showMessage(self._placeholder())
+
+    def _select_only(self, item: QtWidgets.QTreeWidgetItem) -> None:
+        """Make ``item`` the only highlighted tree item, without signals."""
+        self._syncing = True
+        try:
+            self._tree.clearSelection()
+            item.setSelected(True)
+        finally:
+            self._syncing = False
+        self._update_delete_button()
+
+    def _show_root_details(self, root: str) -> None:
+        """Render the model-wide inspector for ``root``."""
+        if root == self._details_root:
+            return
+        info = next((model for model in self._models if model.root == root), None)
+        self._details_node = ""
+        self._details_root = root
+        if info is None:
+            self._inspector.showMessage("This model is no longer part of the scene.")
+            return
+        target = TARGET_JOINTS if self._active_tab else TARGET_BODIES
+        self._inspector.showModel(info, target)
 
     def _show_details(self, node: str) -> None:
         # Maya reports selection changes far more often than rows change, and
@@ -1486,6 +1744,7 @@ class PhysicsPanel(QtWidgets.QWidget):
             return
         row = self._info.row_at(node) or self._row_under(node)
         self._details_node = node
+        self._details_root = ""
         if isinstance(row, RigidBodyInfo):
             self._inspector.showBody(row)
         elif isinstance(row, JointInfo):
@@ -1546,4 +1805,4 @@ class PhysicsPanel(QtWidgets.QWidget):
         """What the inspector says when no row is selected."""
         if self._info.is_empty:
             return self._idle_message()
-        return "Select a rigid body or a joint to inspect it."
+        return ""

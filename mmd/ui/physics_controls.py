@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from typing import cast
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from mmd.maya.physics_draw_modes import BODY_DRAW_MODE_LABELS, JOINT_DRAW_MODE_LABELS
 from mmd.maya.rigid_body_info import JointInfo, JointStatus, RigidBodyInfo
 
 # Keep in sync with kGroupColors in rigid_body_shape_geometry_override.cpp.
@@ -34,8 +36,6 @@ GROUP_COLORS = (
 GROUP_LABELS = {group: f"Group {group}" for group in range(16)}
 COLLIDER_LABELS = {1: "Box", 2: "Sphere", 3: "Capsule"}
 PHYSICS_MODE_LABELS = {0: "FollowBone", 1: "Physics", 2: "PhysicsBone"}
-BODY_DRAW_MODE_LABELS = {0: "Off", 1: "Wire", 2: "Solid", 3: "WireSolid"}
-JOINT_DRAW_MODE_LABELS = {0: "Off", 1: "Hub", 2: "Ranges"}
 
 ANGLE_TRIPLES = ("jointAngularMin", "jointAngularMax")
 """Joint limit attributes in the scene's angle unit, shown with that unit."""
@@ -412,4 +412,68 @@ def _enum_control(
         combo.addItem(f"Unknown ({value})", value)
     combo.setCurrentIndex(combo.findData(value))
     combo.activated.connect(lambda _index: commit(attr, combo.currentData()))
+    return combo
+
+
+def draw_mode_summary(
+    values: Sequence[int], labels: Mapping[int, str], *, empty: str
+) -> str:
+    """One caption for a model-wide draw-mode value set.
+
+    A uniform value is shown as its label, differing values as
+    ``Mixed — Off 1 · Wire 2`` with the per-mode counts, and an empty set as
+    ``empty`` — the panel never claims one mode the model does not have.
+    """
+    if not values:
+        return empty
+    counts = Counter(values)
+    if len(counts) == 1:
+        value = values[0]
+        return labels.get(value, f"Unknown ({value})")
+    return "Mixed — " + " · ".join(
+        f"{labels.get(value, f'Unknown ({value})')} {count}"
+        for value, count in sorted(counts.items())
+    )
+
+
+def model_draw_mode_control(
+    parent: QtWidgets.QWidget,
+    *,
+    summary: str,
+    labels: Mapping[int, str],
+    enabled: bool,
+    commit: Callable[[int], None],
+) -> QtWidgets.QComboBox:
+    """Display the aggregate value and offer only valid modes for this node type."""
+    combo = QtWidgets.QComboBox(parent)
+    combo.setMinimumWidth(0)
+    combo.setSizePolicy(
+        QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed
+    )
+    if not enabled:
+        combo.addItem(summary)
+        combo.setEnabled(False)
+        return combo
+
+    if summary not in labels.values():
+        combo.addItem(summary)
+        model = cast(QtGui.QStandardItemModel, combo.model())
+        caption = model.item(0)
+        if caption is not None:
+            caption.setEnabled(False)
+
+    for value, label in labels.items():
+        combo.addItem(label, value)
+    combo.setCurrentIndex(combo.findText(summary))
+    combo.setToolTip(
+        f"{summary}\nApplies to every row of this type in the model, including filtered rows. "
+        "Skips referenced nodes, locked nodes and locked or connected attributes."
+    )
+
+    def activated(index: int) -> None:
+        data = combo.itemData(index)
+        if isinstance(data, int):
+            commit(data)
+
+    combo.activated.connect(activated)
     return combo

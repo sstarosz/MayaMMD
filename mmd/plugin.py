@@ -78,6 +78,7 @@ _MMD_MODULES = [
     "mmd.maya.nodes.bone_morph_node",
     "mmd.maya.cmds.bone_blend_shape_cmd",
     "mmd.maya.rigid_body_info",
+    "mmd.maya.physics_draw_modes",
     "mmd.ui.collapsible_section",
     "mmd.ui.physics_controls",
     "mmd.ui.physics_panel",

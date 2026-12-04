@@ -12,7 +12,7 @@ import os
 import unittest
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 # ── Force offscreen platform BEFORE Qt imports ─────────────────────────
@@ -32,6 +32,7 @@ from shiboken6 import isValid
 # class identities stable for this process.
 os.environ["MAYAMMD_DEV"] = "0"
 
+from mmd.maya import physics_draw_modes as pdm
 from mmd.maya.rigid_body_info import (
     JointInfo,
     JointStatus,
@@ -41,6 +42,7 @@ from mmd.maya.rigid_body_info import (
 from mmd.ui import physics_panel as pp
 from mmd.ui import tool_main_widget as tw
 from mmd.ui.collapsible_section import CollapsibleSection
+from mmd.ui.physics_controls import BODY_DRAW_MODE_LABELS, JOINT_DRAW_MODE_LABELS
 from mmd.ui.physics_panel import Grouping, PhysicsPanel, grouped_rows
 
 del os.environ["MAYAMMD_DEV"]
@@ -120,6 +122,48 @@ def _info(
     **overrides: Any,
 ) -> PhysicsInfo:
     return replace(_BASE_INFO, bodies=tuple(bodies), joints=tuple(joints), **overrides)
+
+
+def _draw_mode_result(
+    target: str = pdm.TARGET_BODIES,
+    mode: int = 1,
+    applied: int = 1,
+    unchanged: int = 0,
+    skipped: Sequence[tuple[str, str]] = (),
+) -> pdm.DrawModeResult:
+    """A batch result with the requested outcome counts, in PMX order."""
+    rows: list[pdm.DrawModeRow] = []
+    for count in range(applied):
+        rows.append(
+            pdm.DrawModeRow(
+                index=len(rows),
+                name=f"body{count}",
+                node=f"|Miku_Root|shape{count}",
+                outcome=pdm.APPLIED,
+            )
+        )
+    for count in range(unchanged):
+        rows.append(
+            pdm.DrawModeRow(
+                index=len(rows),
+                name=f"same{count}",
+                node=f"|Miku_Root|same{count}",
+                outcome=pdm.UNCHANGED,
+            )
+        )
+    for name, reason in skipped:
+        rows.append(
+            pdm.DrawModeRow(
+                index=len(rows),
+                name=name,
+                node=f"|Miku_Root|{name}|pmxRigidBodyShape",
+                outcome=pdm.SKIPPED,
+                reason=reason,
+            )
+        )
+    return pdm.DrawModeResult(
+        model_root="|Miku_Root", target=target, mode=mode, rows=tuple(rows)
+    )
 
 
 def _child(item: QtWidgets.QTreeWidgetItem, index: int) -> QtWidgets.QTreeWidgetItem:
@@ -285,9 +329,10 @@ class TestEmptyStates(_PanelTestBase):
         self.panel.showModel(_info())
         self.assertIn("no rigid bodies or joints", " ".join(_labels(self.panel)))
 
-    def test_placeholder_asks_for_a_selection(self) -> None:
+    def test_unselected_inspector_has_no_selection_hint(self) -> None:
         self.panel.showModel(_info([_body(0, "hip")]))
-        self.assertIn("Select a rigid body", " ".join(_labels(self.panel.inspector)))
+        self.assertEqual(self.panel.inspector.sections, {})
+        self.assertNotIn("Select a rigid body", " ".join(_labels(self.panel.inspector)))
 
 
 class TestListContent(_PanelTestBase):
@@ -467,20 +512,22 @@ class TestSelection(_PanelTestBase):
         self._select(0, 0)
         self.panel.syncSelection(["|Miku_Root|Miku_Bones|hip_Jnt"])
         self.assertEqual(self.panel.selected_node, "")
-        self.assertIn("Select a rigid body", " ".join(_labels(self.panel.inspector)))
+        self.assertEqual(self.panel.inspector.sections, {})
 
     def test_sync_selects_only_rows_in_the_first_matching_tab(self) -> None:
         self.panel.syncSelection([self.body.node, self.joint.node, "|unknown"])
         self.assertEqual(self.panel.tabs.currentIndex(), 0)
         self.assertEqual(self.panel.selected_paths(), [self.body.guide])
 
-    def test_selecting_a_heading_only_resets_the_inspector(self) -> None:
+    def test_selecting_a_bucket_heading_only_resets_the_inspector(self) -> None:
         self._select(0, 0)
         self.panel.grouping_box.setCurrentIndex(1)
-        heading = self.groups()[0]
+        heading = self.groups()[0].child(0)
         self.panel.tree.setCurrentItem(heading)
         self.assertEqual(self.emitted, [self.body.node])
-        self.assertIn("Select a rigid body", " ".join(_labels(self.panel.inspector)))
+        self.assertEqual(self.panel.inspector.sections, {})
+        self.assertEqual(self.panel.selected_root, "")
+        self.assertFalse(self.panel.delete_button.isEnabled())
 
     def test_refresh_keeps_the_selected_row(self) -> None:
         self._select(1, 0)
@@ -528,6 +575,185 @@ class TestSelection(_PanelTestBase):
         self.assertEqual(self.panel.tabs.tabText(1), "Joints (0)")
         self.assertEqual(self.panel.tree.topLevelItemCount(), 0)
         self.assertFalse(self.panel.delete_button.isEnabled())
+
+
+class TestModelInspector(_PanelTestBase):
+    """A selectable model heading and its model-wide draw-mode controls."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.body = _body(0, "hip", draw_mode=1)
+        self.other = _body(1, "hair", draw_mode=2)
+        self.joint = _joint(0, "knee", draw_mode=2)
+        self.panel.showScene([_info([self.body, self.other], [self.joint])])
+        self.requests: list[tuple[str, str, int]] = []
+        self.panel.displayModeRequested.connect(
+            lambda info, target, mode: self.requests.append((info.root, target, mode))
+        )
+        self.emitted: list[str] = []
+        self.panel.selectionChanged.connect(self.emitted.append)
+
+    def _select_root(self, index: int = 0) -> QtWidgets.QTreeWidgetItem:
+        root = self.groups()[index]
+        self.panel.tree.setCurrentItem(root)
+        return root
+
+    def _combo(self, name: str) -> QtWidgets.QComboBox:
+        combo = self.panel.inspector.findChild(QtWidgets.QComboBox, name)
+        assert combo is not None
+        return combo
+
+    def test_model_heading_shows_only_the_display_controls(self) -> None:
+        self._select_root()
+        self.assertEqual(self.panel.selected_root, "|Miku_Root")
+        self.assertEqual(self.panel.inspector.title, "|Miku_Root")
+        self.assertEqual(self.panel.inspector._header.text(), "Miku_Root")
+        self.assertEqual(list(self.panel.inspector.sections), ["Display"])
+        self.assertEqual(self.emitted, [])
+        self.assertIsNotNone(
+            self.panel.inspector.findChild(QtWidgets.QComboBox, "Body Draw Mode")
+        )
+        self.assertIsNone(
+            self.panel.inspector.findChild(QtWidgets.QComboBox, "Joint Draw Mode")
+        )
+
+    def test_mixed_values_show_a_disabled_mixed_caption(self) -> None:
+        self._select_root()
+        combo = self._combo("Body Draw Mode")
+        self.assertTrue(combo.isEnabled())
+        self.assertEqual(combo.currentIndex(), 0)
+        self.assertEqual(combo.currentText(), "Mixed — Wire 1 · Solid 1")
+        model = cast(QtGui.QStandardItemModel, combo.model())
+        caption = model.item(0)
+        assert caption is not None
+        self.assertFalse(caption.isEnabled())
+        self.panel.tabs.setCurrentIndex(1)
+        self._select_root()
+        joint = self._combo("Joint Draw Mode")
+        self.assertEqual(joint.currentText(), "Ranges")
+        self.assertEqual(joint.count(), len(JOINT_DRAW_MODE_LABELS))
+        self.assertIsNone(
+            self.panel.inspector._sections[0].findChild(
+                QtWidgets.QComboBox, "Body Draw Mode"
+            )
+        )
+
+    def test_uniform_values_show_the_shared_mode(self) -> None:
+        self.panel.showScene(
+            [
+                _info(
+                    [_body(0, "hip", draw_mode=1), _body(1, "hair", draw_mode=1)],
+                    [self.joint],
+                )
+            ]
+        )
+        self._select_root()
+        combo = self._combo("Body Draw Mode")
+        self.assertEqual(combo.currentText(), "Wire")
+        self.assertEqual(combo.currentData(), 1)
+        self.assertEqual(combo.count(), len(BODY_DRAW_MODE_LABELS))
+        self.assertNotIn(
+            "Mixed", [combo.itemText(index) for index in range(combo.count())]
+        )
+
+    def test_empty_model_disables_the_draw_controls(self) -> None:
+        self.panel.inspector.showModel(_info())
+        body = self._combo("Body Draw Mode")
+        self.assertFalse(body.isEnabled())
+        self.assertEqual(body.currentText(), "No rigid bodies")
+        self.panel.inspector.showModel(_info(), pdm.TARGET_JOINTS)
+        joint = self.panel.inspector._sections[0].findChild(
+            QtWidgets.QComboBox, "Joint Draw Mode"
+        )
+        assert joint is not None
+        self.assertFalse(joint.isEnabled())
+        self.assertEqual(joint.currentText(), "No joints")
+
+    def test_choosing_a_mode_requests_only_that_model_and_type(self) -> None:
+        miku = _info([_body(0, "hip", draw_mode=1)])
+        rin = _info(
+            [_body(0, "hip", draw_mode=2)],
+            [_joint(0, "link", draw_mode=0)],
+            root="|Rin_Root",
+        )
+        self.panel.showScene([miku, rin])
+        self._select_root(1)
+        combo = self._combo("Body Draw Mode")
+        combo.activated.emit(combo.findData(3))
+        self.assertEqual(self.requests, [("|Rin_Root", "bodies", 3)])
+        self.panel.tabs.setCurrentIndex(1)
+        self._select_root()
+        joint = self._combo("Joint Draw Mode")
+        joint.activated.emit(joint.findData(1))
+        self.assertEqual(
+            self.requests,
+            [("|Rin_Root", "bodies", 3), ("|Rin_Root", "joints", 1)],
+        )
+
+    def test_mixed_state_emits_the_picked_mode(self) -> None:
+        self._select_root()
+        combo = self._combo("Body Draw Mode")
+        combo.activated.emit(combo.findData(2))
+        self.assertEqual(self.requests, [("|Miku_Root", "bodies", 2)])
+
+    def test_model_heading_clears_row_selection_and_delete(self) -> None:
+        body_item = self.panel._items[0]
+        self.panel.tree.setCurrentItem(body_item)
+        self.assertTrue(self.panel.delete_button.isEnabled())
+        self._select_root()
+        self.assertEqual(self.panel.selected_node, "")
+        self.assertEqual(self.panel.selected_paths(), [])
+        self.assertFalse(self.panel.delete_button.isEnabled())
+
+    def test_model_heading_survives_a_refresh(self) -> None:
+        self._select_root()
+        self.emitted.clear()
+        self.panel.showScene([_info([self.body, self.other], [self.joint])])
+        self.assertEqual(self.panel.selected_root, "|Miku_Root")
+        self.assertEqual(self.panel.inspector.title, "|Miku_Root")
+        self.assertEqual(list(self.panel.inspector.sections), ["Display"])
+        self.assertEqual(self.emitted, [])
+
+    def test_model_heading_survives_a_tab_switch(self) -> None:
+        self._select_root()
+        self.panel.tabs.setCurrentIndex(1)
+        self.assertEqual(self.panel.selected_root, "")
+        self.assertNotEqual(self.panel.inspector.title, "|Miku_Root")
+        self._select_root()
+        section = self.panel.inspector._sections[0]
+        self.assertIsNotNone(section.findChild(QtWidgets.QComboBox, "Joint Draw Mode"))
+        self.assertIsNone(section.findChild(QtWidgets.QComboBox, "Body Draw Mode"))
+        self.panel.tabs.setCurrentIndex(0)
+        self.assertEqual(self.panel.selected_root, "|Miku_Root")
+        self.assertEqual(self.panel.inspector.title, "|Miku_Root")
+        section = self.panel.inspector._sections[0]
+        self.assertIsNotNone(section.findChild(QtWidgets.QComboBox, "Body Draw Mode"))
+        self.assertIsNone(section.findChild(QtWidgets.QComboBox, "Joint Draw Mode"))
+        self.panel.tabs.setCurrentIndex(1)
+        section = self.panel.inspector._sections[0]
+        self.assertIsNotNone(section.findChild(QtWidgets.QComboBox, "Joint Draw Mode"))
+        self.assertIsNone(section.findChild(QtWidgets.QComboBox, "Body Draw Mode"))
+
+    def test_status_reports_applied_and_skipped_rows(self) -> None:
+        result = _draw_mode_result(mode=1, applied=1, skipped=(("hair", pdm.LOCKED),))
+        self.panel.showDrawModeResult(result)
+        status = self.panel.inspector.status_text
+        self.assertIn("Applied Wire to 1 rigid body", status)
+        self.assertIn("skipped 1: hair (locked)", status)
+        tooltip = self.panel.inspector.status_tooltip
+        self.assertIn("|Miku_Root|hair|pmxRigidBodyShape", tooltip)
+        self.assertIn("locked", tooltip)
+
+        self.panel.showDrawModeResult(
+            _draw_mode_result(target=pdm.TARGET_JOINTS, mode=2, applied=2)
+        )
+        self.assertIn("Applied Ranges to 2 joints", self.panel.inspector.status_text)
+
+    def test_rendering_clears_a_stale_batch_report(self) -> None:
+        self.panel.showDrawModeResult(_draw_mode_result())
+        self.assertTrue(self.panel.inspector.status_text)
+        self.panel.tree.setCurrentItem(self.panel._items[0])
+        self.assertEqual(self.panel.inspector.status_text, "")
 
 
 class TestFilter(_PanelTestBase):
@@ -1494,7 +1720,7 @@ class TestToolWidgetWiring(unittest.TestCase):
             patch.object(tw.cmds, "ls", return_value=[]),
         ):
             widget._refresh_physics_panel()
-        read.assert_called_once_with("|Miku_Root")
+        read.assert_called_once_with("|Miku_Root", model_roots=["|Miku_Root"])
         self.assertEqual(widget.physics_panel.info.bodies, info.bodies)
 
     def test_context_change_does_not_reload_physics(self) -> None:
@@ -1577,6 +1803,151 @@ class TestToolWidgetWiring(unittest.TestCase):
         ):
             widget._on_physics_delete_requested(["|Gone|a"])
         confirm.assert_not_called()
+
+    def test_display_mode_request_applies_the_batch_and_defers_the_refresh(
+        self,
+    ) -> None:
+        widget = self._make_widget()
+        result = _draw_mode_result(mode=2)
+        info = _info([_body(0, "hip")])
+        with (
+            patch.object(tw, "apply_draw_mode", return_value=result) as apply,
+            patch.object(QtCore.QTimer, "singleShot") as schedule,
+        ):
+            widget._on_physics_display_mode_requested(info, "bodies", 2)
+        apply.assert_called_once_with(info, "bodies", 2)
+        schedule.assert_called_once()
+        self.assertTrue(widget._draw_mode_refresh_pending)
+        self.assertEqual(widget.physics_panel.inspector.status_text, "")
+
+    def test_deferred_draw_mode_refresh_reports_after_refreshing(self) -> None:
+        widget = self._make_widget()
+        widget.physics_panel.showModel(_info([_body(0, "hip")]))
+        widget.physics_panel.tree.setCurrentItem(
+            widget.physics_panel.tree.topLevelItem(0)
+        )
+        result = _draw_mode_result(mode=2)
+        with (
+            patch.object(tw, "apply_draw_mode", return_value=result),
+            patch.object(QtCore.QTimer, "singleShot") as schedule,
+            patch.object(widget, "_refresh_physics_panel") as refresh,
+        ):
+            widget._on_physics_display_mode_requested(_info(), "bodies", 2)
+            callback = schedule.call_args.args[1]
+            refresh.assert_not_called()
+            callback()
+        refresh.assert_called_once()
+        self.assertIn("Applied Solid", widget.physics_panel.inspector.status_text)
+        self.assertFalse(widget._draw_mode_refresh_pending)
+
+    def test_skipped_draw_mode_reports_one_warning(self) -> None:
+        widget = self._make_widget()
+        result = _draw_mode_result(mode=1, applied=1, skipped=(("hair", pdm.LOCKED),))
+        with (
+            patch.object(tw, "apply_draw_mode", return_value=result),
+            patch.object(tw.cmds, "warning") as warning,
+            patch.object(QtCore.QTimer, "singleShot"),
+        ):
+            widget._on_physics_display_mode_requested(_info(), "bodies", 1)
+        warning.assert_called_once()
+        self.assertIn("hair", warning.call_args.args[0])
+        self.assertIn("locked", warning.call_args.args[0])
+
+    def test_fully_skipped_draw_mode_restores_actual_value(self) -> None:
+        widget = self._make_widget()
+        panel = widget.physics_panel
+        info = _info([_body(0, "hip", draw_mode=0)])
+        panel.showModel(info)
+        panel.tree.setCurrentItem(panel.tree.topLevelItem(0))
+        result = _draw_mode_result(mode=1, applied=0, skipped=(("hip", pdm.LOCKED),))
+        with (
+            patch.object(tw, "apply_draw_mode", return_value=result),
+            patch.object(tw, "read_physics", return_value=info),
+            patch.object(tw.cmds, "warning") as warning,
+        ):
+            combo = panel.inspector.findChild(QtWidgets.QComboBox, "Body Draw Mode")
+            assert combo is not None
+            combo.setCurrentIndex(combo.findData(1))
+            combo.activated.emit(combo.currentIndex())
+            QApplication.processEvents()
+        warning.assert_called_once()
+        combo = panel.inspector._sections[0].findChild(
+            QtWidgets.QComboBox, "Body Draw Mode"
+        )
+        assert combo is not None
+        self.assertEqual(combo.currentText(), "Off")
+        self.assertIn("hip (locked)", panel.inspector.status_text)
+
+    def test_undo_and_redo_refresh_model_and_row_draw_modes(self) -> None:
+        with patch.object(tw.om.MEventMessage, "addEventCallback") as register:
+            widget = self._make_widget()
+        listeners = dict(call.args[:2] for call in register.call_args_list)
+        widget._physics_scene_timer.setInterval(0)
+        panel = widget.physics_panel
+        hip = _body(0, "hip", draw_mode=1)
+        mixed = _info([hip, _body(1, "leg", draw_mode=2)])
+        uniform = _info([replace(body, draw_mode=3) for body in mixed.bodies])
+        panel.showModel(uniform)
+        panel.tree.setCurrentItem(panel.tree.topLevelItem(0))
+        with (
+            patch.object(tw, "read_physics", side_effect=[mixed, uniform]),
+            patch.object(tw.cmds, "ls", return_value=[hip.node]),
+        ):
+            listeners["Undo"](None)
+            QApplication.processEvents()
+            self.assertEqual(
+                panel.inspector.sections["Display"][0], "Mixed — Wire 1 · Solid 1"
+            )
+            panel.syncSelection([hip.node])
+            listeners["Redo"](None)
+            QApplication.processEvents()
+            combo = panel.inspector._sections[-1].findChild(
+                QtWidgets.QComboBox, "Draw Mode"
+            )
+            assert combo is not None
+            self.assertEqual(combo.currentText(), "WireSolid")
+
+    def test_a_model_root_survives_a_stale_maya_selection(self) -> None:
+        widget = self._make_widget()
+        body = _body(0, "hip", draw_mode=1)
+        info = _info([body])
+        widget.physics_panel.showScene([info])
+        root = widget.physics_panel.tree.topLevelItem(0)
+        assert root is not None
+        widget.physics_panel.tree.setCurrentItem(root)
+        self.assertEqual(widget.physics_panel.selected_root, "|Miku_Root")
+        with (
+            patch.object(tw, "read_physics", return_value=info),
+            patch.object(tw.cmds, "ls", return_value=[body.node]),
+        ):
+            widget._refresh_physics_panel()
+        self.assertEqual(widget.physics_panel.selected_root, "|Miku_Root")
+        self.assertEqual(widget.physics_panel.inspector.title, "|Miku_Root")
+        self.assertEqual(list(widget.physics_panel.inspector.sections), ["Display"])
+
+    def test_new_maya_selection_is_mirrored_while_a_model_root_is_shown(
+        self,
+    ) -> None:
+        widget = self._make_widget()
+        widget.physics_panel.showScene([_info([_body(0, "hip")])])
+        root = widget.physics_panel.tree.topLevelItem(0)
+        assert root is not None
+        widget.physics_panel.tree.setCurrentItem(root)
+        with (
+            patch.object(widget.physics_panel, "syncSelection") as sync,
+            patch.object(tw.cmds, "ls", return_value=["|Miku_Root|a"]),
+        ):
+            widget._sync_physics_selection()
+        sync.assert_called_once_with(["|Miku_Root|a"])
+
+    def test_maya_selection_is_mirrored_without_a_model_root(self) -> None:
+        widget = self._make_widget()
+        with (
+            patch.object(widget.physics_panel, "syncSelection") as sync,
+            patch.object(tw.cmds, "ls", return_value=["|Miku_Root|a"]),
+        ):
+            widget._sync_physics_selection()
+        sync.assert_called_once_with(["|Miku_Root|a"])
 
 
 if __name__ == "__main__":
