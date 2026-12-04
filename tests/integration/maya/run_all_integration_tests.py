@@ -201,11 +201,13 @@ def get_node_tests():
     """Import the no-PMX node suites and return their combined test list."""
     from tests.integration.maya.nodes import (
         test_bone_morph_node_integration,
+        test_physics_draw_modes_integration,
         test_rigid_body_node_integration,
     )
 
     return [
         *test_bone_morph_node_integration._TESTS,
+        *test_physics_draw_modes_integration._TESTS,
         *test_rigid_body_node_integration._TESTS,
     ]
 

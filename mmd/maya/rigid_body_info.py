@@ -603,7 +603,7 @@ def _as_vec3(value: Any) -> Vec3:
 # ── Scene readers ──────────────────────────────────────────────────────────
 
 
-def read_physics(root_name: str) -> PhysicsInfo:
+def read_physics(root_name: str, *, model_roots: Sequence[str] = ()) -> PhysicsInfo:
     """Read ``root_name``'s rigid bodies and joints into a :class:`PhysicsInfo`.
 
     Never raises: a half-built scene, or one whose custom nodes are missing,
@@ -613,29 +613,50 @@ def read_physics(root_name: str) -> PhysicsInfo:
     if not root_name or not _exists(root_name):
         return PhysicsInfo()
 
-    solver = _find_solver(root_name)
-    shapes = _solver_sources(solver, "bodyShapes", TYPE_BODY_SHAPE)
-    joint_nodes = _solver_sources(solver, "jointShapes", TYPE_JOINT)
+    # DAG hierarchies can contain nested PMX models, and solver connections
+    # can point outside their model. Both the inspector and its batch edits
+    # must use the same model-local inventory.
+    root_path = root_name if root_name.startswith("|") else _long_paths([root_name])[0]
+    if not root_path:
+        return PhysicsInfo()
+    prefix = root_path + "|"
+    nested = tuple(root + "|" for root in model_roots if root.startswith(prefix))
 
-    if not solver:
-        shapes = _dag_nodes(root_name, TYPE_BODY_SHAPE)
-        joint_nodes = _dag_nodes(root_name, TYPE_JOINT)
-        if shapes or joint_nodes:
-            warnings.append("No pmxRigidBodyNode: listing physics nodes from the DAG")
-    else:
-        # One of the arrays can legitimately be empty — a model may have rigid
-        # bodies and no joints. Only nodes the solver does not cover at all are
-        # worth a warning; they are read from the DAG, ordered by path.
-        if not shapes:
-            loose_bodies = _dag_nodes(root_name, TYPE_BODY_SHAPE)
-            if loose_bodies:
-                shapes = loose_bodies
-                warnings.append("Rigid bodies are not wired into the solver")
-        if not joint_nodes:
-            loose_joints = _dag_nodes(root_name, TYPE_JOINT)
-            if loose_joints:
-                joint_nodes = loose_joints
-                warnings.append("Joints are not wired into the solver")
+    def belongs_to_model(path: str) -> bool:
+        return (
+            bool(root_path) and path.startswith(prefix) and not path.startswith(nested)
+        )
+
+    solver = next(
+        (
+            path
+            for path in _descendants(root_name, TYPE_SOLVER)
+            if belongs_to_model(path)
+        ),
+        "",
+    )
+
+    def sources(attr: str, node_type: str, label: str) -> list[tuple[int, str]]:
+        wired = [
+            (i, path)
+            for i, path in _solver_sources(solver, attr, node_type)
+            if belongs_to_model(path)
+        ]
+        if wired:
+            return wired
+        paths = sorted(
+            path
+            for path in _descendants(root_name, node_type)
+            if belongs_to_model(path)
+        )
+        if solver and paths:
+            warnings.append(f"{label} are not wired into the solver")
+        return list(enumerate(paths))
+
+    shapes = sources("bodyShapes", TYPE_BODY_SHAPE, "Rigid bodies")
+    joint_nodes = sources("jointShapes", TYPE_JOINT, "Joints")
+    if not solver and (shapes or joint_nodes):
+        warnings.append("No pmxRigidBodyNode: listing physics nodes from the DAG")
 
     angle_unit = _angle_unit()
     bodies = _read_bodies(shapes, warnings)
@@ -648,7 +669,7 @@ def read_physics(root_name: str) -> PhysicsInfo:
         log.debug("Physics read (%s): %s", root_name, warning)
 
     return PhysicsInfo(
-        root=root_name,
+        root=root_path,
         solver=solver,
         bodies=tuple(bodies),
         joints=tuple(joints),
@@ -665,12 +686,6 @@ def read_rigid_bodies(root_name: str) -> list[RigidBodyInfo]:
 def read_joints(root_name: str) -> list[JointInfo]:
     """Joints of ``root_name``, in PMX order."""
     return list(read_physics(root_name).joints)
-
-
-def _find_solver(root_name: str) -> str:
-    """Full path of the model's ``pmxRigidBodyNode`` solver, or ``""``."""
-    found = _descendants(root_name, TYPE_SOLVER)
-    return found[0] if found else ""
 
 
 def _solver_sources(solver: str, attr: str, node_type: str) -> list[tuple[int, str]]:
@@ -693,11 +708,6 @@ def _solver_sources(solver: str, attr: str, node_type: str) -> list[tuple[int, s
         )
         if node_type_of == node_type
     ]
-
-
-def _dag_nodes(root_name: str, node_type: str) -> list[tuple[int, str]]:
-    """Descendants of ``root_name`` of ``node_type``, ordered by path."""
-    return list(enumerate(sorted(_descendants(root_name, node_type))))
 
 
 def _read_bodies(

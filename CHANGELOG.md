@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Model-wide physics draw modes.** Select a model heading in the Physics panel
+  to set the active tab's body or joint guides in one undo step. Each control
+  shows mixed values and reports which nodes it skipped. Container visibility is preserved.
+  The idle inspector omits the selection prompt.
+
 - **Inline physics renaming.** Double-click a rigid body or joint’s Name cell
   or press F2 to edit its PMX Local Name. The editor fills the cell so the name
   stays legible. The inspector, filtered rows and joint body labels follow the

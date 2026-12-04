@@ -25,12 +25,13 @@ from mmd.maya.model_visibility import (
     set_all_parts_visibility,
     set_part_visibility,
 )
+from mmd.maya.physics_draw_modes import DrawModeResult, apply_draw_mode
 from mmd.maya.pmx_model_utils import (
     discover_model_roots_in_scene,
     find_all_model_roots_from_selection,
     reset_model_to_bind_pose,
 )
-from mmd.maya.rigid_body_info import read_physics
+from mmd.maya.rigid_body_info import PhysicsInfo, read_physics
 
 log = logging.getLogger(__name__)
 from mmd.maya.pmx_scene_builder import build_pmx_scene
@@ -38,7 +39,7 @@ from mmd.maya.vmd_scene_builder import apply_vmd_to_scene
 from mmd.maya.vpd_scene_builder import apply_vpd_pose_to_scene
 from mmd.ui.collapsible_section import CollapsibleSection
 from mmd.ui.morph_tree_widget import MorphTreeWidget
-from mmd.ui.physics_panel import PhysicsPanel
+from mmd.ui.physics_panel import PhysicsPanel, draw_mode_result_text
 from mmd.ui.visibility_panel import VisibilityPanel
 
 MORPHS_SECTION_HEIGHT = 440
@@ -88,6 +89,9 @@ if _DEV_RELOAD and "mmd.ui.visibility_panel" in sys.modules:
 if _DEV_RELOAD and "mmd.maya.rigid_body_info" in sys.modules:
     importlib.reload(sys.modules["mmd.maya.rigid_body_info"])
     from mmd.maya.rigid_body_info import read_physics
+if _DEV_RELOAD and "mmd.maya.physics_draw_modes" in sys.modules:
+    importlib.reload(sys.modules["mmd.maya.physics_draw_modes"])
+    from mmd.maya.physics_draw_modes import apply_draw_mode
 if _DEV_RELOAD and "mmd.ui.collapsible_section" in sys.modules:
     importlib.reload(sys.modules["mmd.ui.collapsible_section"])
     from mmd.ui.collapsible_section import CollapsibleSection
@@ -95,7 +99,7 @@ if _DEV_RELOAD and "mmd.ui.physics_controls" in sys.modules:
     importlib.reload(sys.modules["mmd.ui.physics_controls"])
 if _DEV_RELOAD and "mmd.ui.physics_panel" in sys.modules:
     importlib.reload(sys.modules["mmd.ui.physics_panel"])
-    from mmd.ui.physics_panel import PhysicsPanel
+    from mmd.ui.physics_panel import PhysicsPanel, draw_mode_result_text
 
 
 # Simple PySide widget (no MayaQWidgetDockableMixin)
@@ -272,6 +276,11 @@ class MMMToolWidget(QtWidgets.QWidget):
         self.physics_panel = PhysicsPanel()
         self._physics_edit_refresh_pending = False
         self.physics_panel.attributeEdited.connect(self._on_physics_attribute_edited)
+        self._draw_mode_refresh_pending = False
+        self._draw_mode_result: DrawModeResult | None = None
+        self.physics_panel.displayModeRequested.connect(
+            self._on_physics_display_mode_requested
+        )
         self.physics_panel.selectionChanged.connect(self._on_physics_selection_changed)
         self.physics_panel.deleteRequested.connect(self._on_physics_delete_requested)
 
@@ -387,9 +396,17 @@ class MMMToolWidget(QtWidgets.QWidget):
         """
         if not self._qt_valid():
             return
+        roots = discover_model_roots_in_scene()
         self.physics_panel.showScene(
-            [read_physics(root) for root in discover_model_roots_in_scene()]
+            [read_physics(root, model_roots=roots) for root in roots]
         )
+        if not self.physics_panel.selected_root:
+            self._sync_physics_selection()
+
+    def _sync_physics_selection(self) -> None:
+        """Mirror an active Maya selection change, including from a model heading."""
+        if not self._qt_valid():
+            return
         self.physics_panel.syncSelection(cmds.ls(selection=True, long=True) or [])
 
     def _schedule_physics_refresh(self, *_args: object) -> None:
@@ -485,6 +502,46 @@ class MMMToolWidget(QtWidgets.QWidget):
         self._physics_edit_refresh_pending = False
         if self._qt_valid():
             self._refresh_physics_panel()
+
+    def _on_physics_display_mode_requested(
+        self, info: PhysicsInfo, target: str, mode: int
+    ) -> None:
+        """Apply one model-wide draw mode through the batch service.
+
+        The write happens synchronously, but the panel refresh is deferred out
+        of the combo's ``activated`` handler: rebuilding the inspector there
+        would delete the widget that emitted the signal.  The batch report is
+        shown only after that refresh, so the re-render cannot clear it.
+        """
+        if not self._qt_valid() or not info.root:
+            return
+        try:
+            result = apply_draw_mode(info, target, mode)
+        except (RuntimeError, ValueError) as exc:
+            log.warning("Could not apply the draw mode: %s", exc)
+            cmds.warning(str(exc))
+            self._schedule_physics_refresh()
+            return
+        if result.skipped_count:
+            summary, details = draw_mode_result_text(result)
+            cmds.warning(f"{summary}\n{details}")
+        # Even a fully skipped gesture changes the combo's current item.
+        # Re-read the actual values before displaying the report.
+        self._draw_mode_result = result
+        if not self._draw_mode_refresh_pending:
+            self._draw_mode_refresh_pending = True
+            QtCore.QTimer.singleShot(0, self._refresh_after_draw_mode)
+
+    def _refresh_after_draw_mode(self) -> None:
+        """Refresh after a batch write, then report what it did."""
+        self._draw_mode_refresh_pending = False
+        result = self._draw_mode_result
+        self._draw_mode_result = None
+        if not self._qt_valid():
+            return
+        self._refresh_physics_panel()
+        if result is not None and result.model_root == self.physics_panel.selected_root:
+            self.physics_panel.showDrawModeResult(result)
 
     def _on_physics_section_toggled(self, expanded: bool) -> None:
         """Re-read when the Physics section is expanded.
@@ -619,7 +676,7 @@ class MMMToolWidget(QtWidgets.QWidget):
         self.ctx.refresh_from_selection()
         # The scene-wide list remains intact; only its selection changes.
         if not self._applying_physics_selection:
-            self.physics_panel.syncSelection(cmds.ls(selection=True, long=True) or [])
+            self._sync_physics_selection()
 
     def _start_selection_listener(self) -> None:
         """Install the selection-changed callback via Maya API 2.0."""

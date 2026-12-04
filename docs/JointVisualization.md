@@ -273,6 +273,21 @@ viewport evaluation) sees it immediately and rebuilds the world at that frame.
 | 1     | Hub    | the hub; when selected, the body links and outlines              |
 | 2     | Ranges | Hub, plus the selected joint's motion ranges (the default)       |
 
+### Model-wide controls
+
+Select a model heading in either Physics tab to open its **Display** section.
+The Rigid Bodies tab shows **Body Draw Mode**, with Off, Wire, Solid and
+WireSolid. The Joints tab shows **Joint Draw Mode**, using the modes in the
+table above. Each control covers the whole model,
+including filtered rows. A caption such as `Mixed — Off 2 · Wire 5` gives the
+number of nodes in each mode.
+
+Choosing a mode updates the editable shapes of that type. The inspector reports
+skipped nodes and gives their paths and reasons in the tooltip. Referenced nodes,
+locked nodes and locked or connected `drawMode` attributes keep their values.
+One **Undo** restores each shape's previous mode. The Visibility section
+continues to control whether the body and joint containers are visible.
+
 ## Size
 
 All hubs of a model share one size, derived by
