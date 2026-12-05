@@ -1837,6 +1837,7 @@ class TestToolWidgetWiring(unittest.TestCase):
         with (
             patch.object(tw, "physics_reference_target", return_value=bone) as resolve,
             patch.object(tw.cmds, "objExists", return_value=True),
+            patch.object(tw.cmds, "encodeString", return_value=bone) as encode,
             patch.object(
                 tw.cmds,
                 "select",
@@ -1849,6 +1850,7 @@ class TestToolWidgetWiring(unittest.TestCase):
             button.click()
         resolve.assert_called_once_with(body.node, "bodyJoint")
         select.assert_called_once_with(bone, replace=True)
+        encode.assert_called_once_with(bone)
         evaluate.assert_called_once_with(f'showEditorExact "{bone}";')
         sync.assert_not_called()
         write.assert_not_called()

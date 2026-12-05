@@ -1,5 +1,4 @@
 import importlib
-import json
 import logging
 import os
 import sys
@@ -603,9 +602,9 @@ class MMMToolWidget(QtWidgets.QWidget):
             if show_in_attribute_editor:
                 from maya import mel
 
-                mel.eval(f"showEditorExact {json.dumps(node, ensure_ascii=False)};")
+                mel.eval(f'showEditorExact "{cmds.encodeString(node)}";')
         except Exception as exc:
-            log.warning("Could not select %s: %s", node, exc)
+            log.warning("Could not navigate to %s: %s", node, exc)
         finally:
             self._applying_physics_selection = False
 

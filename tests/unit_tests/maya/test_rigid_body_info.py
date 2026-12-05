@@ -228,12 +228,14 @@ class _FakeScene:
             return [self.types.get(node, "transform") for node in nodes]
         return self.types.get(nodes, "transform")
 
-    def ls(self, names, long=False, **_kwargs):
+    def ls(self, names, long=False, **kwargs):
         requested = names if isinstance(names, list) else [names]
+        node_type = kwargs.get("exactType")
         return [
             path
-            for path in self.types
-            if any(path == name or path.endswith(f"|{name}") for name in requested)
+            for path, kind in self.types.items()
+            if (node_type is None or kind == node_type)
+            and any(path == name or path.endswith(f"|{name}") for name in requested)
         ]
 
     def get_attr(self, objects, asString=False, multiIndices=False, **_kwargs):
@@ -422,6 +424,17 @@ class TestRigidBodies(_PhysicsTestBase):
         del scene.sources[f"{shape}.bodyJoint"]
         self.assertEqual(rbi.physics_reference_target(shape, "bodyJoint"), "")
         self.assertEqual(rbi.read_physics(scene.root).bodies[0].bone_node, "")
+
+    def test_bone_reference_ignores_non_joint_connections(self) -> None:
+        scene = self.scene()
+        transform = f"{scene.root}|boneGroup"
+        scene.types[transform] = "transform"
+        shape = scene.add_body("hip", bone=transform)
+
+        body = rbi.read_physics(scene.root).bodies[0]
+        self.assertEqual(body.bone_node, "")
+        self.assertEqual(body.bone, "")
+        self.assertEqual(rbi.physics_reference_target(shape, "bodyJoint"), "")
 
     def test_order_follows_solver_index_not_dag_order(self) -> None:
         """The list must read like PMX Editor, i.e. ``bodyShapes[]`` order."""

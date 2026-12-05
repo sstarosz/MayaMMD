@@ -468,10 +468,10 @@ def _source_of(plug: str) -> str:
     return str(sources[0]).rpartition(".")[0] if sources else ""
 
 
-def _long_paths(names: Sequence[str]) -> list[str]:
-    """Long DAG paths for ``names``, in the same order, in one call.
+def _long_paths(names: Sequence[str], *, node_type: str = "") -> list[str]:
+    """Long DAG paths for ``names``, optionally restricted to an exact Maya type.
 
-    Match full paths and Maya's shortest unique suffixes. An ambiguous or
+    Keep input order and match Maya's shortest unique suffixes. An ambiguous or
     missing name resolves to an empty string, never an arbitrary sibling.
     """
     if not names:
@@ -479,7 +479,8 @@ def _long_paths(names: Sequence[str]) -> list[str]:
     nonempty = [name for name in names if name]
     if not nonempty:
         return [""] * len(names)
-    found = _safe(lambda: cmds.ls(nonempty, long=True), []) or []
+    flags = {"exactType": node_type} if node_type else {}
+    found = _safe(lambda: cmds.ls(nonempty, long=True, **flags), []) or []
     by_suffix: dict[str, set[str]] = {}
     for path in set(map(str, found)):
         parts = path.split("|")
@@ -505,10 +506,10 @@ def physics_reference_target(node: str, attribute: str) -> str:
     }.get(attribute)
     if not expected_type or not node.startswith("|"):
         return ""
-    target = _long_paths([_source_of(f"{node}.{attribute}")])[0]
-    return (
-        target if target.startswith("|") and _type_of(target) == expected_type else ""
-    )
+    target = _long_paths([_source_of(f"{node}.{attribute}")], node_type=expected_type)[
+        0
+    ]
+    return target if target.startswith("|") else ""
 
 
 def _types_of(nodes: Sequence[str]) -> list[str]:
@@ -734,7 +735,9 @@ def _read_bodies(
     if not shapes:
         return []
     columns = _Columns(shapes)
-    bones = _long_paths([_source_of(f"{shape}.bodyJoint") for shape in shapes])
+    bones = _long_paths(
+        [_source_of(f"{shape}.bodyJoint") for shape in shapes], node_type="joint"
+    )
     try:
         # Each column is materialized ONCE and then indexed: reading it inside
         # the loop would rebuild the whole column for every node (O(n^2)).
