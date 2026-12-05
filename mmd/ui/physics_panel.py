@@ -14,8 +14,8 @@ the flat list cannot. Bodies and joints have separate tabs with counts.
 
 The inspector is built like the Attribute Editor: a pinned bold node title,
 then collapsible sections of typed attribute controls, labels right-aligned,
-values left-aligned in fields. Every section shares one label
-column width, so all fields start and end on the same vertical edges.  Every
+values left-aligned in fields. Every section shares one label column width,
+and reference rows reserve space beside the field for navigation. Every
 row is one entry in a declarative table (``_BODY_SECTIONS`` /
 ``_JOINT_SECTIONS``); ``physics_controls`` supplies the typed editors.
 
@@ -344,7 +344,7 @@ _BODY_SECTIONS: tuple[_BodySection, ...] = (
     ),
     (
         "Follows",
-        (("Bone", lambda body: body.bone or "—"),),
+        (("Bone", lambda body: body.bone or "(no bone)"),),
     ),
     (
         "Rest Pose",
@@ -389,8 +389,22 @@ _JOINT_SECTIONS: tuple[_JointSection, ...] = (
     (
         "Bodies",
         (
-            ("Body A", lambda joint: f"{joint.body_a_index}: {joint.body_a or '—'}"),
-            ("Body B", lambda joint: f"{joint.body_b_index}: {joint.body_b or '—'}"),
+            (
+                "Body A",
+                lambda joint: (
+                    f"{joint.body_a_index}: {joint.body_a}"
+                    if joint.body_a
+                    else "(missing body)"
+                ),
+            ),
+            (
+                "Body B",
+                lambda joint: (
+                    f"{joint.body_b_index}: {joint.body_b}"
+                    if joint.body_b
+                    else "(missing body)"
+                ),
+            ),
         ),
     ),
     (
@@ -537,6 +551,30 @@ def _label_column_width(font: QtGui.QFont) -> int:
     )
 
 
+def _reference_icon() -> QtGui.QIcon:
+    """Draw an arrow entering a frame for the reference buttons."""
+    pixmap = QtGui.QPixmap(36, 36)
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+    outline = QtGui.QPainterPath()
+    outline.moveTo(6, 6)
+    outline.lineTo(6, 3.5)
+    outline.lineTo(15, 3.5)
+    outline.lineTo(15, 14.5)
+    outline.lineTo(6, 14.5)
+    outline.lineTo(6, 12)
+    outline.moveTo(2, 9)
+    outline.lineTo(10, 9)
+    outline.moveTo(7.5, 6.5)
+    outline.lineTo(10, 9)
+    outline.lineTo(7.5, 11.5)
+    with QtGui.QPainter(pixmap) as painter:
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.setPen(QtGui.QPen(QtGui.QColor(VALUE_COLOR), 1.4))
+        painter.drawPath(outline)
+    return QtGui.QIcon(pixmap)
+
+
 class _ValueField(QtWidgets.QLabel):
     """A read-only descriptive field, aligned like names in the editors."""
 
@@ -577,6 +615,7 @@ class _InspectorSection(QtWidgets.QWidget):
         commit: Callable[[str, object], None] | None,
         factories: Mapping[str, Callable[[QtWidgets.QWidget], QtWidgets.QWidget | None]]
         | None = None,
+        navigation: Mapping[str, QtWidgets.QToolButton] | None = None,
     ) -> None:
         super().__init__(parent)
         layout = QtWidgets.QVBoxLayout(self)
@@ -601,6 +640,7 @@ class _InspectorSection(QtWidgets.QWidget):
         self._names = [name for name, _ in rows]
         self._values = [value for _, value in rows]
         for row, (name, value) in enumerate(rows):
+            button = navigation.get(name) if navigation else None
             key = QtWidgets.QLabel(name, self.body)
             key.setStyleSheet(f"color: {LABEL_COLOR};")
             key.setAlignment(
@@ -628,7 +668,14 @@ class _InspectorSection(QtWidgets.QWidget):
                     QtCore.Qt.AlignmentFlag.AlignRight
                     | QtCore.Qt.AlignmentFlag.AlignTop
                 )
-            content.addWidget(control, row, 1)
+            if button is None:
+                content.addWidget(control, row, 1)
+            else:
+                reference_row = QtWidgets.QHBoxLayout()
+                reference_row.setSpacing(6)
+                reference_row.addWidget(control, 1)
+                reference_row.addWidget(button, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+                content.addLayout(reference_row, row, 1)
         layout.addWidget(self.body)
         self.header.toggled.connect(self.body.setVisible)
 
@@ -661,6 +708,7 @@ class PhysicsInspector(QtWidgets.QWidget):
 
     attributeEdited = QtCore.Signal(str, str, object)
     displayModeRequested = QtCore.Signal(object, str, int)
+    referenceRequested = QtCore.Signal(str, str)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -762,6 +810,14 @@ class PhysicsInspector(QtWidgets.QWidget):
                 for title, rows in _BODY_SECTIONS
             ],
             body,
+            navigation={
+                "Bone": self._reference_button(
+                    body.node,
+                    "bodyJoint",
+                    body.bone_node,
+                    "Show bone in Attribute Editor",
+                )
+            },
         )
 
     def showJoint(self, joint: JointInfo) -> None:
@@ -773,7 +829,39 @@ class PhysicsInspector(QtWidgets.QWidget):
                 for title, rows in _JOINT_SECTIONS
             ],
             joint,
+            navigation={
+                "Body A": self._reference_button(
+                    joint.node,
+                    "jointBodyA",
+                    joint.body_a_node,
+                    "Show Body A in Rigid Bodies",
+                ),
+                "Body B": self._reference_button(
+                    joint.node,
+                    "jointBodyB",
+                    joint.body_b_node,
+                    "Show Body B in Rigid Bodies",
+                ),
+            },
         )
+
+    def _reference_button(
+        self, node: str, attribute: str, target: str, action: str
+    ) -> QtWidgets.QToolButton:
+        button = QtWidgets.QToolButton(self._body)
+        button.setObjectName(attribute + "Navigation")
+        button.setIcon(_reference_icon())
+        button.setIconSize(QtCore.QSize(18, 18))
+        button.setAutoRaise(True)
+        side = max(24, button.fontMetrics().height() + 8)
+        button.setFixedSize(side, side)
+        button.setAccessibleName(action)
+        button.setToolTip(
+            f"{action}\n{target}" if target else f"{action}\nReference unavailable"
+        )
+        button.setEnabled(bool(target))
+        button.clicked.connect(lambda: self.referenceRequested.emit(node, attribute))
+        return button
 
     def showModel(self, info: PhysicsInfo, target: str = TARGET_BODIES) -> None:
         """Render the active tab's model-wide statistics and draw-mode control."""
@@ -923,6 +1011,7 @@ class PhysicsInspector(QtWidgets.QWidget):
         header: str | None = None,
         factories: Mapping[str, Callable[[QtWidgets.QWidget], QtWidgets.QWidget | None]]
         | None = None,
+        navigation: Mapping[str, QtWidgets.QToolButton] | None = None,
     ) -> None:
         same_node = title == self._title
         collapsed = (
@@ -958,6 +1047,7 @@ class PhysicsInspector(QtWidgets.QWidget):
                 source,
                 commit,
                 factories,
+                navigation,
             )
             section.header.setChecked(collapsed.get(name, True))
             self._sections.append(section)
@@ -1049,6 +1139,7 @@ class PhysicsPanel(QtWidgets.QWidget):
     deleteRequested = QtCore.Signal(list)
     attributeEdited = QtCore.Signal(str, str, object)
     displayModeRequested = QtCore.Signal(object, str, int)
+    referenceRequested = QtCore.Signal(str, str)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1088,6 +1179,7 @@ class PhysicsPanel(QtWidgets.QWidget):
         self._inspector = PhysicsInspector(self)
         self._inspector.attributeEdited.connect(self.attributeEdited)
         self._inspector.displayModeRequested.connect(self.displayModeRequested.emit)
+        self._inspector.referenceRequested.connect(self.referenceRequested.emit)
         splitter.addWidget(self._inspector)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
@@ -1404,6 +1496,17 @@ class PhysicsPanel(QtWidgets.QWidget):
             parent = parent.parent()
         self._tree.scrollToItem(item)
 
+    def revealBody(self, node: str) -> bool:
+        """Select and reveal the rigid body with this exact data-node path."""
+        if not node or not any(body.node == node for body in self._info.bodies):
+            return False
+        self.tabs.setCurrentIndex(0)
+        self._filter.clear()
+        if not self._select_node(node, emit=False):
+            return False
+        self.revealSelected()
+        return True
+
     # ── Tree building ─────────────────────────────────────────────────────
 
     def _switch_tab(self, index: int) -> None:
@@ -1678,14 +1781,17 @@ class PhysicsPanel(QtWidgets.QWidget):
         """Index into :attr:`_items` of the row standing for ``node``."""
         if not node:
             return None
+        under_guide = None
         for index, item in enumerate(self._items):
             own = str(item.data(0, _NodeRole) or "")
             guide = str(item.data(0, _GuideRole) or "")
             # A selection can land on the data node, on the guide, or on
             # anything under the guide; all of them mean the same row.
-            if node in (own, guide) or (guide and node.startswith(f"{guide}|")):
+            if node in (own, guide):
                 return index
-        return None
+            if under_guide is None and guide and node.startswith(f"{guide}|"):
+                under_guide = index
+        return under_guide
 
     def _select_node(self, node: str, emit: bool = True) -> bool:
         """Make the row for ``node`` current; ``False`` when there is none."""

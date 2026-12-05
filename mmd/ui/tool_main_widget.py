@@ -1,4 +1,5 @@
 import importlib
+import json
 import logging
 import os
 import sys
@@ -31,7 +32,7 @@ from mmd.maya.pmx_model_utils import (
     find_all_model_roots_from_selection,
     reset_model_to_bind_pose,
 )
-from mmd.maya.rigid_body_info import PhysicsInfo, read_physics
+from mmd.maya.rigid_body_info import PhysicsInfo, physics_reference_target, read_physics
 
 log = logging.getLogger(__name__)
 from mmd.maya.pmx_scene_builder import build_pmx_scene
@@ -282,6 +283,9 @@ class MMMToolWidget(QtWidgets.QWidget):
             self._on_physics_display_mode_requested
         )
         self.physics_panel.selectionChanged.connect(self._on_physics_selection_changed)
+        self.physics_panel.referenceRequested.connect(
+            self._on_physics_reference_requested
+        )
         self.physics_panel.deleteRequested.connect(self._on_physics_delete_requested)
 
         # Guard against the select -> Maya callback -> sync -> select loop.
@@ -448,6 +452,12 @@ class MMMToolWidget(QtWidgets.QWidget):
                 "NameChanged",
             )
         ]
+        registrations.append(
+            (
+                om.MDGMessage.addConnectionCallback,
+                (self._on_physics_connection_changed,),
+            )
+        )
         for register, args in registrations:
             try:
                 self._physics_callbacks.append(register(*args))
@@ -455,6 +465,16 @@ class MMMToolWidget(QtWidgets.QWidget):
                 log.warning(
                     "Could not register the physics callback with %s: %s", args, exc
                 )
+
+    def _on_physics_connection_changed(
+        self, _source: om.MPlug, destination: om.MPlug, _made: bool, _data: object
+    ) -> None:
+        if destination.partialName(useLongNames=True) in (
+            "bodyJoint",
+            "jointBodyA",
+            "jointBodyB",
+        ):
+            self._schedule_physics_refresh()
 
     def _on_physics_attribute_edited(
         self, node: str, attribute: str, value: object
@@ -552,7 +572,24 @@ class MMMToolWidget(QtWidgets.QWidget):
         if expanded:
             self._refresh_physics_panel()
 
-    def _on_physics_selection_changed(self, node: str) -> None:
+    def _on_physics_reference_requested(self, node: str, attribute: str) -> None:
+        """Follow a live reference from the inspector."""
+        target = physics_reference_target(node, attribute)
+        if not target:
+            self._refresh_physics_panel()
+            return
+        if attribute == "bodyJoint":
+            self._on_physics_selection_changed(target, show_in_attribute_editor=True)
+            return
+        if not self.physics_panel.revealBody(target):
+            self._refresh_physics_panel()
+            if not self.physics_panel.revealBody(target):
+                return
+        self._on_physics_selection_changed(target)
+
+    def _on_physics_selection_changed(
+        self, node: str, *, show_in_attribute_editor: bool = False
+    ) -> None:
         """Select the node picked in the panel (switching model if needed)."""
         if not self._qt_valid() or self._applying_physics_selection or not node:
             return
@@ -563,6 +600,10 @@ class MMMToolWidget(QtWidgets.QWidget):
         self._applying_physics_selection = True
         try:
             cmds.select(node, replace=True)
+            if show_in_attribute_editor:
+                from maya import mel
+
+                mel.eval(f"showEditorExact {json.dumps(node, ensure_ascii=False)};")
         except Exception as exc:
             log.warning("Could not select %s: %s", node, exc)
         finally:

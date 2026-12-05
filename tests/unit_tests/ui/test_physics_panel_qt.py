@@ -1207,7 +1207,7 @@ class TestInspectorStyle(_PanelTestBase):
         self.assertEqual(freedom[0], "welded")
 
     def test_every_section_shares_one_label_and_field_column(self) -> None:
-        """Labels right, values left, and one x for every field edge."""
+        """Labels and values align, including the edge of the reference row."""
         self.panel.resize(700, 800)
         self.panel.show()
         self.panel.syncSelection([self.body.node])
@@ -1230,12 +1230,23 @@ class TestInspectorStyle(_PanelTestBase):
         self.assertTrue(labels)
 
         lefts = {field.mapTo(self.panel, QtCore.QPoint(0, 0)).x() for field in fields}
+        bone_field = next(field for field in fields if field.objectName() == "Bone")
+        button = next(
+            section.body.findChild(QtWidgets.QToolButton, "bodyJointNavigation")
+            for section in sections
+            if section.header.text() == "Follows"
+        )
+        ends = [field for field in fields if field is not bone_field] + [button]
         rights = {
-            field.mapTo(self.panel, QtCore.QPoint(field.width(), 0)).x()
-            for field in fields
+            end.mapTo(self.panel, QtCore.QPoint(end.width(), 0)).x() for end in ends
         }
         self.assertEqual(len(lefts), 1, f"fields start at different x: {lefts}")
         self.assertEqual(len(rights), 1, f"fields end at different x: {rights}")
+        self.assertLess(
+            bone_field.mapTo(self.panel, QtCore.QPoint(bone_field.width(), 0)).x(),
+            button.mapTo(self.panel, QtCore.QPoint(0, 0)).x(),
+        )
+        self.assertFalse(button.icon().isNull())
         for label in labels:
             self.assertTrue(label.alignment() & QtCore.Qt.AlignmentFlag.AlignRight)
         for field in fields:
@@ -1387,7 +1398,7 @@ class TestToolWidgetWiring(unittest.TestCase):
 
         widget = self._make_widget()
         callbacks = list(widget._physics_callbacks)
-        self.assertEqual(len(callbacks), 11)
+        self.assertEqual(len(callbacks), 12)
         shiboken6.delete(widget)
         with patch.object(tw.om.MMessage, "removeCallback") as remove:
             widget.cleanup()
@@ -1809,6 +1820,110 @@ class TestToolWidgetWiring(unittest.TestCase):
         with patch.object(tw.cmds, "select") as select:
             widget._on_physics_selection_changed("|Miku_Root|Miku_Bodies|x")
         select.assert_not_called()
+
+    def test_bone_navigation_opens_attribute_editor_without_selection_echo(
+        self,
+    ) -> None:
+        from maya import mel
+
+        widget = self._make_widget()
+        panel = widget.physics_panel
+        bone = "|Miku_Root|Skeleton|miku:hip"
+        body = _body(0, "hip", bone="miku:hip", bone_node=bone)
+        panel.showModel(_info([body]))
+        panel.syncSelection([body.node])
+        button = panel.inspector.findChild(QtWidgets.QToolButton, "bodyJointNavigation")
+        self.assertIn("Attribute Editor", button.toolTip())
+        with (
+            patch.object(tw, "physics_reference_target", return_value=bone) as resolve,
+            patch.object(tw.cmds, "objExists", return_value=True),
+            patch.object(
+                tw.cmds,
+                "select",
+                side_effect=lambda *a, **k: widget._on_maya_selection_changed(None),
+            ) as select,
+            patch.object(widget, "_sync_physics_selection") as sync,
+            patch.object(tw.cmds, "setAttr") as write,
+            patch.object(mel, "eval") as evaluate,
+        ):
+            button.click()
+        resolve.assert_called_once_with(body.node, "bodyJoint")
+        select.assert_called_once_with(bone, replace=True)
+        evaluate.assert_called_once_with(f'showEditorExact "{bone}";')
+        sync.assert_not_called()
+        write.assert_not_called()
+        self.assertEqual(panel.selected_node, body.node)
+
+    def test_joint_navigation_reveals_both_endpoints_in_the_matching_model(
+        self,
+    ) -> None:
+        widget = self._make_widget()
+        panel = widget.physics_panel
+        a = _body(0, "hip")
+        b = _body(1, "hip", guide=f"{a.guide}|nested", node=f"{a.guide}|nested|shape")
+        duplicate = replace(
+            a,
+            node=a.node.replace("|Miku_Root", "|Other"),
+            guide=a.guide.replace("|Miku_Root", "|Other"),
+        )
+        joint = _joint(0, "link", body_a_node=a.node, body_b_node=b.node, body_b="hip")
+        panel.showScene(
+            [PhysicsInfo(root="|Other", bodies=(duplicate,)), _info([a, b], [joint])]
+        )
+        panel.syncSelection([a.node])
+        model = panel.tree.currentItem().parent()
+        model.setExpanded(False)
+        panel.syncSelection([joint.node])
+        panel.filter_edit.setText("link")
+        for attr, body in (("jointBodyA", a), ("jointBodyB", b)):
+            with self.subTest(attr=attr):
+                button = panel.inspector._sections[1].findChild(
+                    QtWidgets.QToolButton, f"{attr}Navigation"
+                )
+                with (
+                    patch.object(
+                        tw, "physics_reference_target", return_value=body.node
+                    ) as resolve,
+                    patch.object(tw.cmds, "objExists", return_value=True),
+                    patch.object(tw.cmds, "select") as select,
+                    patch.object(tw.cmds, "setAttr") as write,
+                ):
+                    button.click()
+                resolve.assert_called_once_with(joint.node, attr)
+                select.assert_called_once_with(body.node, replace=True)
+                write.assert_not_called()
+                self.assertEqual(panel.tabs.currentIndex(), 0)
+                self.assertEqual(panel.selected_node, body.node)
+                self.assertEqual(panel.inspector.title, body.node)
+                self.assertFalse(panel.tree.currentItem().isHidden())
+                self.assertTrue(panel.tree.currentItem().parent().isExpanded())
+                panel.syncSelection([joint.node])
+
+    def test_deleted_reference_refreshes_to_a_disabled_button(self) -> None:
+        widget = self._make_widget()
+        panel = widget.physics_panel
+        body = _body(0, "hip")
+        joint = _joint(0, "link", body_a_node=body.node)
+        panel.showModel(_info([body], [joint]))
+        panel.syncSelection([joint.node])
+        button = panel.inspector.findChild(
+            QtWidgets.QToolButton, "jointBodyANavigation"
+        )
+        self.assertTrue(button.isEnabled())
+        missing = replace(joint, body_a_node="", body_a_index=-1, body_a="")
+        with (
+            patch.object(tw, "physics_reference_target", return_value=""),
+            patch.object(tw, "read_physics", return_value=_info([], [missing])),
+            patch.object(tw.cmds, "ls", return_value=[joint.node]),
+            patch.object(tw.cmds, "select") as select,
+        ):
+            button.click()
+        select.assert_not_called()
+        button = panel.inspector._sections[1].findChild(
+            QtWidgets.QToolButton, "jointBodyANavigation"
+        )
+        self.assertFalse(button.isEnabled())
+        self.assertEqual(panel.inspector.sections["Bodies"][0], "(missing body)")
 
     def test_picking_a_deleted_row_re_reads_instead(self) -> None:
         widget = self._make_widget()
