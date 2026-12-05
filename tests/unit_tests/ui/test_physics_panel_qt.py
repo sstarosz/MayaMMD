@@ -573,7 +573,8 @@ class TestSelection(_PanelTestBase):
         self.panel.showModel(_info([self.body], []))
         self.assertEqual(self.panel.tabs.currentIndex(), 1)
         self.assertEqual(self.panel.tabs.tabText(1), "Joints (0)")
-        self.assertEqual(self.panel.tree.topLevelItemCount(), 0)
+        self.assertEqual(self.panel.tree.topLevelItemCount(), 1)
+        self.assertEqual(self.panel.tree.topLevelItem(0).childCount(), 0)
         self.assertFalse(self.panel.delete_button.isEnabled())
 
 
@@ -603,12 +604,19 @@ class TestModelInspector(_PanelTestBase):
         assert combo is not None
         return combo
 
-    def test_model_heading_shows_only_the_display_controls(self) -> None:
+    def test_model_heading_shows_statistics_and_display_controls(self) -> None:
         self._select_root()
         self.assertEqual(self.panel.selected_root, "|Miku_Root")
         self.assertEqual(self.panel.inspector.title, "|Miku_Root")
         self.assertEqual(self.panel.inspector._header.text(), "Miku_Root")
-        self.assertEqual(list(self.panel.inspector.sections), ["Display"])
+        sections = self.panel.inspector.sections
+        self.assertEqual(
+            sections["Entire model"],
+            ["|Miku_Root", _BASE_INFO.solver, "2", "2", "0"],
+        )
+        self.assertEqual(sections["Physics modes"], ["2"])
+        self.assertEqual(sections["Collision groups"], ["1", "1"])
+        self.assertNotIn("Joint status", sections)
         self.assertEqual(self.emitted, [])
         self.assertIsNotNone(
             self.panel.inspector.findChild(QtWidgets.QComboBox, "Body Draw Mode")
@@ -616,6 +624,48 @@ class TestModelInspector(_PanelTestBase):
         self.assertIsNone(
             self.panel.inspector.findChild(QtWidgets.QComboBox, "Joint Draw Mode")
         )
+
+    def test_filtered_summary_tracks_its_model_across_edits_and_refreshes(self) -> None:
+        other = _info([_body(0, "other")], root="|Other")
+        joint = replace(
+            self.joint, body_a_node=self.body.node, body_b_node=self.other.node
+        )
+        model = _info([self.body, self.other], [joint])
+        self.panel.showScene([other, model])
+        self.panel.filter_edit.setText("hip")
+        self._select_root(1)
+        self.assertEqual(self.panel.inspector.sections["Physics modes"], ["2"])
+        self.panel.applyAttributeEdit(self.body.node, "bodyEnabled", False)
+        self.assertEqual(
+            self.panel.inspector.sections["Entire model"][2:], ["2", "1", "1"]
+        )
+
+        self.panel.filter_edit.clear()
+        self.panel.tabs.setCurrentIndex(1)
+        self._select_root(1)
+        sections = self.panel.inspector.sections
+        self.assertEqual(sections["Entire model"], [model.root, model.solver, "1"])
+        self.assertEqual(sections["Joint status"], ["1"])
+        self.assertIn("Disabled body", _labels(self.panel.inspector))
+        self.assertNotIn("Physics modes", sections)
+        self.assertNotIn("Collision groups", sections)
+        self.panel.tabs.setCurrentIndex(0)
+        empty = _info(solver="")
+        for snapshot in (empty, model, empty):
+            self.panel.showScene([other, snapshot])
+            self.assertEqual(self.panel.selected_root, model.root)
+            self.assertEqual(
+                self.panel.inspector.sections["Entire model"][:3],
+                [
+                    model.root,
+                    snapshot.solver or "Missing solver",
+                    str(len(snapshot.bodies)),
+                ],
+            )
+        self.panel.showScene([other])
+        self.assertEqual(self.panel.selected_root, "")
+        self.assertFalse(self.panel.inspector.sections)
+        self.assertEqual(self.emitted, [])
 
     def test_mixed_values_show_a_disabled_mixed_caption(self) -> None:
         self._select_root()
@@ -682,7 +732,7 @@ class TestModelInspector(_PanelTestBase):
         combo.activated.emit(combo.findData(3))
         self.assertEqual(self.requests, [("|Rin_Root", "bodies", 3)])
         self.panel.tabs.setCurrentIndex(1)
-        self._select_root()
+        self._select_root(1)
         joint = self._combo("Joint Draw Mode")
         joint.activated.emit(joint.findData(1))
         self.assertEqual(
@@ -711,7 +761,9 @@ class TestModelInspector(_PanelTestBase):
         self.panel.showScene([_info([self.body, self.other], [self.joint])])
         self.assertEqual(self.panel.selected_root, "|Miku_Root")
         self.assertEqual(self.panel.inspector.title, "|Miku_Root")
-        self.assertEqual(list(self.panel.inspector.sections), ["Display"])
+        self.assertEqual(
+            self.panel.inspector.sections["Entire model"][2:], ["2", "2", "0"]
+        )
         self.assertEqual(self.emitted, [])
 
     def test_model_heading_survives_a_tab_switch(self) -> None:
@@ -1923,7 +1975,10 @@ class TestToolWidgetWiring(unittest.TestCase):
             widget._refresh_physics_panel()
         self.assertEqual(widget.physics_panel.selected_root, "|Miku_Root")
         self.assertEqual(widget.physics_panel.inspector.title, "|Miku_Root")
-        self.assertEqual(list(widget.physics_panel.inspector.sections), ["Display"])
+        self.assertEqual(
+            widget.physics_panel.inspector.sections["Entire model"][2:],
+            ["1", "1", "0"],
+        )
 
     def test_new_maya_selection_is_mirrored_while_a_model_root_is_shown(
         self,

@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Model physics summary.** Select a model heading to see its solver on either tab.
+  The Rigid Bodies tab shows body counts by enabled state, physics mode, and collision group.
+  The Joints tab shows the joint total and counts by status.
+  Counts cover the entire model even when the list is filtered.
+
 - **Model-wide physics draw modes.** Select a model heading in the Physics panel
   to set the active tab's body or joint guides in one undo step. Each control
   shows mixed values and reports which nodes it skipped. Container visibility is preserved.

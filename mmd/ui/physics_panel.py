@@ -27,6 +27,7 @@ Maya UI.
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from enum import Enum
@@ -775,7 +776,7 @@ class PhysicsInspector(QtWidgets.QWidget):
         )
 
     def showModel(self, info: PhysicsInfo, target: str = TARGET_BODIES) -> None:
-        """Render the active tab's draw-mode control using the entire model."""
+        """Render the active tab's model-wide statistics and draw-mode control."""
         if not info.root:
             self.showMessage("")
             return
@@ -805,9 +806,50 @@ class PhysicsInspector(QtWidgets.QWidget):
                 commit=partial(self.displayModeRequested.emit, info, target),
             )
         }
+        totals = [("Model", info.root), ("Solver", info.solver or "Missing solver")]
+        sections = [("Display", [(name, summary)]), ("Entire model", totals)]
+        if target == TARGET_BODIES:
+            enabled = sum(body.enabled for body in info.bodies)
+            totals.extend(
+                [
+                    ("Rigid bodies", str(len(info.bodies))),
+                    ("Enabled", str(enabled)),
+                    ("Disabled", str(len(info.bodies) - enabled)),
+                ]
+            )
+            modes = Counter(
+                body.physics_mode_label
+                or PHYSICS_MODE_LABELS.get(body.physics_mode, str(body.physics_mode))
+                for body in info.bodies
+            )
+            groups = Counter(body.group for body in info.bodies)
+            sections.extend(
+                [
+                    (
+                        "Physics modes",
+                        [(key, str(modes[key])) for key in sorted(modes)]
+                        or [(empty, "0")],
+                    ),
+                    (
+                        "Collision groups",
+                        [(f"Group {key}", str(groups[key])) for key in sorted(groups)]
+                        or [(empty, "0")],
+                    ),
+                ]
+            )
+        else:
+            totals.append(("Joints", str(len(info.joints))))
+            statuses = Counter(joint.status.value for joint in info.joints)
+            sections.append(
+                (
+                    "Joint status",
+                    [(key.capitalize(), str(statuses[key])) for key in sorted(statuses)]
+                    or [(empty, "0")],
+                )
+            )
         self._render(
             info.root,
-            [("Display", [(name, summary)])],
+            sections,
             header=_node_label(info.root),
             factories=factories,
         )
@@ -1335,7 +1377,9 @@ class PhysicsPanel(QtWidgets.QWidget):
             self._items[index].setToolTip(
                 2, _joint_tooltip(updated) if isinstance(updated, JointInfo) else row[2]
             )
-        if self._details_node == node:
+        if self._details_root:
+            self._show_root_details(self._details_root, refresh=True)
+        elif self._details_node == node:
             self._inspector.update_after_edit(updated, attribute)
         regroup = (
             attribute == "bodyGroupId" and self.grouping is Grouping.COLLISION_GROUP
@@ -1404,8 +1448,6 @@ class PhysicsPanel(QtWidgets.QWidget):
             self._tree.setRootIsDecorated(True)
             for model in self._models:
                 _, buckets = grouped_rows(model, self.grouping)[self._active_tab]
-                if not any(rows for _, rows in buckets):
-                    continue
                 root = self._add_heading(
                     None,
                     model.root.rsplit("|", 1)[-1],
@@ -1600,7 +1642,7 @@ class PhysicsPanel(QtWidgets.QWidget):
         # survived the filter.
         for group in reversed(self._groups):
             visible = self._visible_count(group)
-            group.setHidden(visible == 0)
+            group.setHidden(bool(needle) and (not group.childCount() or visible == 0))
             if needle and visible:
                 group.setExpanded(True)
         current = self._tree.currentItem()
@@ -1724,9 +1766,9 @@ class PhysicsPanel(QtWidgets.QWidget):
             self._syncing = False
         self._update_delete_button()
 
-    def _show_root_details(self, root: str) -> None:
+    def _show_root_details(self, root: str, *, refresh: bool = False) -> None:
         """Render the model-wide inspector for ``root``."""
-        if root == self._details_root:
+        if root == self._details_root and not refresh:
             return
         info = next((model for model in self._models if model.root == root), None)
         self._details_node = ""
