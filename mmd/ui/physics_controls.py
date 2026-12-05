@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from typing import cast
+from functools import partial
+from typing import Literal, cast
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from mmd.maya.joint_motion import AxisEdit, AxisMotion, MotionPreset, motion_preset
 from mmd.maya.physics_draw_modes import BODY_DRAW_MODE_LABELS, JOINT_DRAW_MODE_LABELS
-from mmd.maya.rigid_body_info import JointInfo, JointStatus, RigidBodyInfo
+from mmd.maya.rigid_body_info import JointInfo, JointStatus, RangeKind, RigidBodyInfo
 
 # Keep in sync with kGroupColors in rigid_body_shape_geometry_override.cpp.
 GROUP_COLORS = (
@@ -37,9 +39,6 @@ GROUP_LABELS = {group: f"Group {group}" for group in range(16)}
 COLLIDER_LABELS = {1: "Box", 2: "Sphere", 3: "Capsule"}
 PHYSICS_MODE_LABELS = {0: "FollowBone", 1: "Physics", 2: "PhysicsBone"}
 
-ANGLE_TRIPLES = ("jointAngularMin", "jointAngularMax")
-"""Joint limit attributes in the scene's angle unit, shown with that unit."""
-
 BODY_SCALARS = {
     "Mass": ("mass", "bodyMass", 10.0),
     "Move Attenuation": ("linear_damping", "bodyLinearDamping", 1.0),
@@ -51,14 +50,6 @@ BODY_VECTORS = {
     "Shape Size": ("shape_size", "bodyShapeSize"),
     "Rest Translate": ("rest_translate", "bodyRestTranslate"),
     "Rest Rotate": ("rest_rotate", "bodyRestRotate"),
-}
-JOINT_VECTORS = {
-    "Linear Min": ("linear_min", "jointLinearMin"),
-    "Linear Max": ("linear_max", "jointLinearMax"),
-    "Angular Min": ("angular_min", "jointAngularMin"),
-    "Angular Max": ("angular_max", "jointAngularMax"),
-    "Linear": ("linear_stiffness", "jointLinearStiffness"),
-    "Angular": ("angular_stiffness", "jointAngularStiffness"),
 }
 
 
@@ -79,31 +70,65 @@ def _group_icon(group: int, body: RigidBodyInfo | None = None) -> QtGui.QIcon:
     return QtGui.QIcon(pixmap)
 
 
+class _ScrollThroughComboBox(QtWidgets.QComboBox):
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        event.ignore()
+
+
+class _ScrollThroughSlider(QtWidgets.QSlider):
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        event.ignore()
+
+
 class PrecisionSpinBox(QtWidgets.QDoubleSpinBox):
     """Three display decimals, with round-trip precision while editing."""
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        event.ignore()
 
     def textFromValue(self, value: float) -> str:
         if self.hasFocus():
             # repr is the shortest decimal that round-trips to this double.
             return repr(value).replace(".", self.locale().decimalPoint())
-        return self.locale().toString(0.0 if abs(value) < 0.0005 else value, "f", 3)
+        return self._number_locale().toString(
+            0.0 if abs(value) < 0.0005 else value, "f", 3
+        )
 
     def valueFromText(self, text: str) -> float:
         # Qt may interpret the rounded display when focus/steps change. That
         # display must never replace the underlying, higher-precision value.
         if text == self.textFromValue(self.value()):
             return self.value()
-        value, _ok = cast("tuple[float, bool]", self.locale().toDouble(text))
-        return value
-
-    def validate(self, text: str, position: int):
-        validator = QtGui.QDoubleValidator(self.minimum(), self.maximum(), 323)
-        validator.setLocale(self.locale())
-        validator.setNotation(QtGui.QDoubleValidator.Notation.ScientificNotation)
-        return cast(
-            "tuple[QtGui.QValidator.State, str, int]",
-            validator.validate(text, position),
+        locale = self._number_locale()
+        value, ok = cast(
+            "tuple[float, bool]", locale.toDouble(self._decimal_text(text, locale))
         )
+        return value if ok else self.value()
+
+    def validate(
+        self, text: str, position: int
+    ) -> tuple[QtGui.QValidator.State, str, int]:
+        locale = self._number_locale()
+        validator = QtGui.QDoubleValidator(self.minimum(), self.maximum(), 323)
+        validator.setLocale(locale)
+        validator.setNotation(QtGui.QDoubleValidator.Notation.ScientificNotation)
+        state, _, _ = validator.validate(self._decimal_text(text, locale), position)
+        return state, text, position
+
+    def _number_locale(self) -> QtCore.QLocale:
+        # A single comma or dot is always a decimal separator in these fields.
+        locale = self.locale()
+        locale.setNumberOptions(
+            locale.numberOptions()
+            | QtCore.QLocale.NumberOption.OmitGroupSeparator
+            | QtCore.QLocale.NumberOption.RejectGroupSeparator
+        )
+        return locale
+
+    @staticmethod
+    def _decimal_text(text: str, locale: QtCore.QLocale) -> str:
+        decimal = locale.decimalPoint()
+        return text.replace(".", decimal).replace(",", decimal)
 
     def focusInEvent(self, event: QtGui.QFocusEvent) -> None:
         self.lineEdit().setText(
@@ -117,7 +142,9 @@ class PrecisionSpinBox(QtWidgets.QDoubleSpinBox):
         self.lineEdit().setText(self.textFromValue(self.value()))
 
 
-def _number(value: float, parent: QtWidgets.QWidget) -> QtWidgets.QDoubleSpinBox:
+def _number(
+    value: float, parent: QtWidgets.QWidget, *, compact: bool = False
+) -> QtWidgets.QDoubleSpinBox:
     field = PrecisionSpinBox(parent)
     field.setRange(-1e100, 1e100)
     # Keep the full double range, including tiny values. Display precision is
@@ -129,6 +156,8 @@ def _number(value: float, parent: QtWidgets.QWidget) -> QtWidgets.QDoubleSpinBox
     field.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft)
     field.setValue(value)
     field.setMinimumWidth(0)
+    if compact:
+        field.setMaximumWidth(field.fontMetrics().horizontalAdvance("-1234.000") + 16)
     field.setSizePolicy(
         QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed
     )
@@ -155,7 +184,7 @@ class ScalarControl(QtWidgets.QWidget):
         if minimum is not None:
             # Keep legacy values visible without changing the scene on display.
             self.field.setMinimum(min(minimum, value))
-        self.slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal, self)
+        self.slider = _ScrollThroughSlider(QtCore.Qt.Orientation.Horizontal, self)
         self.slider.setRange(0, 1000)
         self._low = min(0.0, value) if minimum is None else minimum
         self._high = max(maximum, value) if minimum is None else maximum
@@ -226,6 +255,192 @@ class CollisionMaskControl(QtWidgets.QWidget):
             self.checkboxes.append(check)
 
 
+class JointMotionEditors:
+    """Keep the Freedom, Limits, and Stiffness editors in sync after a scene edit."""
+
+    def __init__(
+        self, joint: JointInfo, commit: Callable[[MotionPreset | AxisEdit], None]
+    ) -> None:
+        self._commit = commit
+        self._refreshers: list[Callable[[], None]] = []
+        self.set_joint(joint)
+
+    def set_joint(self, joint: JointInfo) -> None:
+        self._joint = joint
+        self._freedom = joint.freedom
+        self._preset = motion_preset(joint)
+        for refresh in self._refreshers:
+            refresh()
+
+    def preset(self, parent: QtWidgets.QWidget) -> QtWidgets.QComboBox:
+        combo = _ScrollThroughComboBox(parent)
+        combo.setMaximumWidth(
+            combo.fontMetrics().horizontalAdvance("Custom · rotates and translates")
+            + 32
+        )
+        for preset in MotionPreset:
+            combo.addItem(preset.value, preset)
+        combo.setToolTip(
+            "Welded locks all axes at zero. Translation only opens the linear "
+            "axes and Rotation only opens the angular axes. Custom restores "
+            "the prior limits and allows independent axis edits."
+        )
+        combo.activated.connect(lambda index: self._commit(combo.itemData(index)))
+
+        def refresh() -> None:
+            custom = combo.findData(MotionPreset.CUSTOM)
+            combo.setItemText(
+                custom,
+                f"Custom · {self._freedom.summary}"
+                if self._preset is MotionPreset.CUSTOM
+                else MotionPreset.CUSTOM.value,
+            )
+            combo.setCurrentIndex(combo.findData(self._preset))
+
+        self._refreshers.append(refresh)
+        return combo
+
+    def axes(self, parent: QtWidgets.QWidget, *, angular: bool) -> QtWidgets.QWidget:
+        row, layout = self._row(parent)
+        group = "angular" if angular else "linear"
+        for axis, letter in enumerate("XYZ"):
+            axis_name = f"{group.capitalize()} {letter}"
+            combo = _ScrollThroughComboBox(row)
+            combo.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed
+            )
+            combo.setMaximumWidth(
+                combo.fontMetrics().horizontalAdvance(AxisMotion.LIMITED_SPRING.label)
+                + 32
+            )
+            combo.setAccessibleName(f"{axis_name} mode")
+            combo.activated.connect(
+                lambda index, axis=axis, combo=combo: self._edit(
+                    angular, axis, "motion", combo.itemData(index)
+                )
+            )
+
+            def refresh(axis=axis, axis_name=axis_name, combo=combo) -> None:
+                summary = getattr(self._freedom, group)[axis]
+                current = AxisMotion((summary.kind, summary.spring))
+                choices = [
+                    motion
+                    for motion in AxisMotion
+                    if self._preset is MotionPreset.CUSTOM
+                    or motion.kind is summary.kind
+                ]
+                if choices != [combo.itemData(index) for index in range(combo.count())]:
+                    combo.clear()
+                    for motion in choices:
+                        combo.addItem(motion.label, motion)
+                combo.setCurrentIndex(combo.findData(current))
+                combo.setEnabled(len(choices) > 1)
+                combo.setToolTip(
+                    f"{axis_name}: {current.label}. "
+                    "Custom allows individual limit edits. "
+                    "Selecting a spring restores its previous stiffness."
+                )
+
+            self._refreshers.append(refresh)
+            layout.addWidget(combo, 1)
+        layout.addStretch()
+        return row
+
+    def limits(
+        self, parent: QtWidgets.QWidget, *, angular: bool, upper: bool
+    ) -> QtWidgets.QWidget:
+        row, layout = self._row(parent)
+        group = "angular" if angular else "linear"
+        bound: Literal["lower", "upper"] = "upper" if upper else "lower"
+        suffix = "max" if upper else "min"
+        for axis, letter in enumerate("XYZ"):
+            field = _number(0.0, row, compact=True)
+            field.setAccessibleName(
+                f"{group.capitalize()} {letter} {'maximum' if upper else 'minimum'}"
+            )
+            field.editingFinished.connect(
+                partial(self._edit_number, field, angular, axis, bound)
+            )
+
+            def refresh(axis=axis, field=field) -> None:
+                field.setValue(getattr(self._joint, f"{group}_{suffix}")[axis])
+                field.setToolTip(
+                    f"{field.accessibleName()} ({self._joint.angle_unit})"
+                    if angular
+                    else field.accessibleName()
+                )
+                summary = getattr(self._freedom, group)[axis]
+                field.setEnabled(
+                    summary.kind is RangeKind.LIMITED
+                    and self._preset is MotionPreset.CUSTOM
+                )
+
+            self._refreshers.append(refresh)
+            layout.addWidget(field, 1)
+        layout.addStretch()
+        return row
+
+    def stiffness(
+        self, parent: QtWidgets.QWidget, *, angular: bool
+    ) -> QtWidgets.QWidget:
+        row, layout = self._row(parent)
+        group = "angular" if angular else "linear"
+        for axis, letter in enumerate("XYZ"):
+            stiffness = _number(0.0, row, compact=True)
+            stiffness.setAccessibleName(f"{group.capitalize()} {letter} stiffness")
+            stiffness.setToolTip(stiffness.accessibleName())
+            stiffness.editingFinished.connect(
+                partial(self._edit_number, stiffness, angular, axis, "stiffness")
+            )
+
+            def refresh(axis=axis, stiffness=stiffness) -> None:
+                summary = getattr(self._freedom, group)[axis]
+                stiffness.setValue(
+                    getattr(self._joint, f"{group}_stiffness")[axis]
+                    if summary.spring
+                    else 0.0
+                )
+                stiffness.setEnabled(summary.spring)
+
+            self._refreshers.append(refresh)
+            layout.addWidget(stiffness, 1)
+        layout.addStretch()
+        return row
+
+    @staticmethod
+    def _row(
+        parent: QtWidgets.QWidget,
+    ) -> tuple[QtWidgets.QWidget, QtWidgets.QHBoxLayout]:
+        row = QtWidgets.QWidget(parent)
+        layout = QtWidgets.QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        return row, layout
+
+    def _edit(
+        self,
+        angular: bool,
+        axis: int,
+        field: Literal["motion", "lower", "upper", "stiffness"],
+        value: AxisMotion | float,
+    ) -> None:
+        self._commit(AxisEdit(angular, axis, field, value, self._joint.angle_unit))
+
+    def _edit_number(
+        self,
+        control: QtWidgets.QDoubleSpinBox,
+        angular: bool,
+        axis: int,
+        field: Literal["lower", "upper", "stiffness"],
+    ) -> None:
+        if not control.isEnabled():
+            return
+        group = "angular" if angular else "linear"
+        suffix = {"lower": "min", "upper": "max", "stiffness": "stiffness"}[field]
+        if control.value() != getattr(self._joint, f"{group}_{suffix}")[axis]:
+            self._edit(angular, axis, field, control.value())
+
+
 def attribute_control(
     source: RigidBodyInfo | JointInfo,
     section: str,
@@ -238,7 +453,7 @@ def attribute_control(
         return _name_control(source, name, parent, commit)
     if isinstance(source, RigidBodyInfo):
         return _body_control(source, section, name, parent, commit)
-    return _joint_control(source, section, name, parent, commit)
+    return _joint_control(source, name, parent, commit)
 
 
 def _name_control(
@@ -310,7 +525,6 @@ def _body_control(
 
 def _joint_control(
     joint: JointInfo,
-    section: str,
     name: str,
     parent: QtWidgets.QWidget,
     commit: Callable,
@@ -323,10 +537,6 @@ def _joint_control(
             "Read-only: status is derived from the connected bodies, "
             "their enabled states, and their physics modes.",
         )
-    # "Freedom" describes the limits the joint resolves to; "Limits" and
-    # "Stiffness" hold the stored triples.  Only the latter are editable.
-    if section != "Freedom" and name in JOINT_VECTORS:
-        return _vector_control(joint, JOINT_VECTORS[name], name, parent, commit)
     if name == "Draw Mode":
         return _enum_control(
             joint.draw_mode, "drawMode", JOINT_DRAW_MODE_LABELS, parent, commit
@@ -335,7 +545,7 @@ def _joint_control(
 
 
 def _vector_control(
-    source: RigidBodyInfo | JointInfo,
+    source: RigidBodyInfo,
     mapping: tuple[str, str],
     name: str,
     parent: QtWidgets.QWidget,
@@ -361,10 +571,6 @@ def _vector_control(
         field.setToolTip(f"{name} {axis}")
         layout.addWidget(field)
         field.editingFinished.connect(entered)
-    if attr in ANGLE_TRIPLES:
-        unit = QtWidgets.QLabel(getattr(source, "angle_unit", ""), widget)
-        unit.setToolTip(f"{name} in the scene's angle unit")
-        layout.addWidget(unit)
     return widget
 
 
@@ -374,7 +580,7 @@ def _readonly_enum(
     parent: QtWidgets.QWidget,
     explanation: str,
 ) -> QtWidgets.QComboBox:
-    combo = QtWidgets.QComboBox(parent)
+    combo = _ScrollThroughComboBox(parent)
     for key, label in choices.items():
         combo.addItem(label, key)
     if value not in choices:
@@ -398,7 +604,7 @@ def _enum_control(
     commit: Callable,
     body: RigidBodyInfo | None = None,
 ) -> QtWidgets.QWidget:
-    combo = QtWidgets.QComboBox(parent)
+    combo = _ScrollThroughComboBox(parent)
     combo.setMinimumWidth(0)
     combo.setSizePolicy(
         QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed
@@ -445,7 +651,7 @@ def model_draw_mode_control(
     commit: Callable[[int], None],
 ) -> QtWidgets.QComboBox:
     """Display the aggregate value and offer only valid modes for this node type."""
-    combo = QtWidgets.QComboBox(parent)
+    combo = _ScrollThroughComboBox(parent)
     combo.setMinimumWidth(0)
     combo.setSizePolicy(
         QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed

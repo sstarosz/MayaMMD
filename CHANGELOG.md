@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Joint motion presets and springs.** In the Physics panel's Freedom section,
+  choose Welded, Translation only, Rotation only, or Custom. Custom restores
+  prior limits and lets you lock, limit, or free each axis. Each axis dropdown
+  also controls its spring. Turning a spring off
+  stores its stiffness for reuse. The mouse wheel scrolls the inspector over
+  editable fields, and numeric inputs accept a decimal dot or comma.
+
 - **Physics reference navigation.** Open a rigid body's linked bone in Maya's
   Attribute Editor, or jump from either joint endpoint to its rigid body
   inspector. The Physics panel switches tabs and reveals hidden rows.

@@ -793,10 +793,179 @@ def test_joint_gallery_effective_modes():
     return True
 
 
+def test_joint_motion_presets():
+    """Presets feed the native solver and restore a mixed custom configuration."""
+    from mmd.maya.joint_motion import MotionPreset, edit_joint_motion, motion_preset
+    from mmd.maya.rigid_body_info import RangeKind, read_joints
+
+    group, solver, _ja, _jb = _make_physics_scene()
+    _add_bodies(solver, 2)
+    cmds.pmxRigidBodyConstraint(solver, bodyA=0, bodyB=1)
+    joint = _joint_at(solver, 0)
+    cmds.setAttr(f"{joint}.jointLinearMin", -2, 1, 0)
+    cmds.setAttr(f"{joint}.jointLinearMax", 3, -1, 0)
+    set_angle3_radians(f"{joint}.jointAngularMin", (0.25, -0.5, 0.1))
+    set_angle3_radians(f"{joint}.jointAngularMax", (0.25, 0.3, -0.1))
+    cmds.setAttr(f"{joint}.jointAngularStiffness", 2, 5, 7)
+    assert_eq(
+        motion_preset(read_joints(group)[0]), MotionPreset.CUSTOM, "imported settings"
+    )
+    original_unit = cmds.currentUnit(query=True, angle=True)
+    try:
+        cmds.currentUnit(angle="deg")
+        for preset, linear, angular in (
+            (MotionPreset.WELDED, 0.0, 0.0),
+            (MotionPreset.TRANSLATION, 1.0, 0.0),
+            (MotionPreset.ROTATION, 0.0, 1.0),
+        ):
+            updated = edit_joint_motion(joint, preset)
+            assert_eq(motion_preset(updated), preset, "preset identity")
+            assert_eq(motion_preset(read_joints(group)[0]), preset, "scene snapshot")
+            assert_eq(
+                cmds.getAttr(f"{solver}.joints[0].jointLinearMin")[0],
+                (linear,) * 3,
+                "native linear lower bound",
+            )
+            assert_eq(updated.linear_max, (-linear,) * 3, "linear upper bound")
+            assert_true(
+                approx_equal_tuple(
+                    get_angle3_radians(f"{solver}.joints[0].jointAngularMax"),
+                    (-angular,) * 3,
+                ),
+                "native angular upper bound",
+            )
+            assert_eq(
+                tuple(axis.kind for axis in updated.freedom.angular),
+                (RangeKind.FREE if angular else RangeKind.FIXED,) * 3,
+                "angular freedom",
+            )
+            assert_eq(updated.angular_stiffness, (2.0, 5.0, 7.0), "stored springs")
+        cmds.undo()
+        assert_eq(
+            motion_preset(read_joints(group)[0]), MotionPreset.TRANSLATION, "undo"
+        )
+        cmds.redo()
+        assert_eq(motion_preset(read_joints(group)[0]), MotionPreset.ROTATION, "redo")
+
+        cmds.currentUnit(angle="rad")
+        assert_eq(
+            motion_preset(read_joints(group)[0]), MotionPreset.ROTATION, "radian preset"
+        )
+        restored = edit_joint_motion(joint, MotionPreset.CUSTOM)
+        assert_eq(restored.linear_min, (-2.0, 1.0, 0.0), "restored linear minimum")
+        assert_eq(restored.linear_max, (3.0, -1.0, 0.0), "restored linear maximum")
+        assert_true(
+            approx_equal_tuple(restored.angular_min, (0.25, -0.5, 0.1)),
+            "restored angular minimum",
+        )
+        assert_true(
+            approx_equal_tuple(restored.angular_max, (0.25, 0.3, -0.1)),
+            "restored angular maximum",
+        )
+    finally:
+        cmds.currentUnit(angle=original_unit)
+    return True
+
+
+def test_joint_motion_axes_and_springs():
+    """Axis edits use wrapped angles and spring toggles restore stiffness."""
+    import math
+
+    from mmd.maya.joint_motion import (
+        AxisEdit,
+        AxisMotion,
+        MotionPreset,
+        edit_joint_motion,
+    )
+    from mmd.maya.rigid_body_info import RangeKind
+
+    _group, solver, _ja, _jb = _make_physics_scene()
+    _add_bodies(solver, 2)
+    cmds.pmxRigidBodyConstraint(solver, bodyA=0, bodyB=1)
+    joint = _joint_at(solver, 0)
+    for angular, axis, motion in (
+        (False, 0, AxisMotion.FREE),
+        (False, 1, AxisMotion.LIMITED),
+        (True, 1, AxisMotion.LIMITED),
+        (True, 2, AxisMotion.FREE),
+    ):
+        unit = cmds.currentUnit(query=True, angle=True)
+        updated = edit_joint_motion(
+            joint, AxisEdit(angular, axis, "motion", motion, unit)
+        )
+    assert_eq(
+        tuple(axis.kind for axis in updated.freedom.linear),
+        (RangeKind.FREE, RangeKind.LIMITED, RangeKind.FIXED),
+        "mixed linear modes",
+    )
+    assert_eq(
+        tuple(axis.kind for axis in updated.freedom.angular),
+        (RangeKind.FIXED, RangeKind.LIMITED, RangeKind.FREE),
+        "mixed angular modes",
+    )
+    assert_true(
+        approx_equal_tuple(
+            get_angle3_radians(f"{joint}.jointAngularMin"),
+            (0.0, -math.pi / 6, 1.0),
+        ),
+        "angular defaults",
+    )
+    wrapped_upper = 2 * math.pi + 0.4 if unit == "rad" else 360 + math.degrees(0.4)
+    updated = edit_joint_motion(joint, AxisEdit(True, 1, "upper", wrapped_upper, unit))
+    assert_eq(updated.freedom.angular[1].kind, RangeKind.LIMITED, "wrapped angle mode")
+    assert_true(abs(updated.freedom.angular[1].upper - 0.4) < 1e-6, "wrapped angle")
+
+    def spring(field, value):
+        return edit_joint_motion(joint, AxisEdit(True, 1, field, value, unit))
+
+    assert_eq(
+        spring("motion", AxisMotion.LIMITED_SPRING).angular_stiffness[1],
+        1.0,
+        "new spring default",
+    )
+    assert_true(
+        abs(cmds.getAttr(f"{joint}.jointAngularMaxY") - wrapped_upper) < 1e-10,
+        "spring-only edit preserves the limit",
+    )
+    spring("stiffness", 12.5)
+    freed = spring("motion", AxisMotion.FREE)
+    assert_eq(freed.angular_stiffness[1], 0.0, "off stiffness")
+    assert_eq(freed.freedom.angular[1].kind, RangeKind.FREE, "free limit")
+    assert_eq(
+        cmds.getAttr(f"{solver}.joints[0].jointAngularStiffness")[0][1],
+        0.0,
+        "native spring off",
+    )
+    cmds.undo()
+    assert_eq(
+        cmds.getAttr(f"{joint}.jointAngularStiffness1"), 12.5, "undo restores stiffness"
+    )
+    assert_true(
+        abs(cmds.getAttr(f"{joint}.jointAngularMaxY") - wrapped_upper) < 1e-10,
+        "same undo restores the limit",
+    )
+    cmds.redo()
+    assert_eq(
+        spring("motion", AxisMotion.FREE_SPRING).angular_stiffness[1],
+        12.5,
+        "restore stiffness",
+    )
+    welded = edit_joint_motion(joint, MotionPreset.WELDED)
+    assert_true(not welded.freedom.angular[1].spring, "locked spring is ineffective")
+    assert_eq(welded.angular_stiffness[1], 12.5, "locked axis retains stiffness")
+    assert_true(
+        edit_joint_motion(joint, MotionPreset.CUSTOM).freedom.angular[1].spring,
+        "restored movable spring",
+    )
+    return True
+
+
 # Test Registry (static — consumed by run_all_integration_tests.py)
 # ─────────────────────────────────────────────────────────────────────────
 
 _TESTS = [
+    ("Joint motion presets and undo", test_joint_motion_presets),
+    ("Joint axis modes and springs", test_joint_motion_axes_and_springs),
     ("Joint display configuration updates", test_joint_display_configuration_updates),
     (
         "Joint display independent of physics",

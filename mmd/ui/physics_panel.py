@@ -36,6 +36,7 @@ from typing import Any
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from mmd.maya.joint_motion import MOTION_ATTRIBUTES
 from mmd.maya.physics_draw_modes import (
     CONNECTED,
     FAILED,
@@ -64,8 +65,8 @@ from mmd.ui.physics_controls import (
     BODY_VECTORS,
     COLLIDER_LABELS,
     JOINT_DRAW_MODE_LABELS,
-    JOINT_VECTORS,
     PHYSICS_MODE_LABELS,
+    JointMotionEditors,
     _group_icon,
     attribute_control,
     draw_mode_summary,
@@ -420,14 +421,8 @@ _JOINT_SECTIONS: tuple[_JointSection, ...] = (
         (
             ("Linear Min", lambda joint: _vector(joint.linear_min)),
             ("Linear Max", lambda joint: _vector(joint.linear_max)),
-            (
-                "Angular Min",
-                lambda joint: f"{_vector(joint.angular_min)} {joint.angle_unit}",
-            ),
-            (
-                "Angular Max",
-                lambda joint: f"{_vector(joint.angular_max)} {joint.angle_unit}",
-            ),
+            ("Angular Min", lambda joint: _vector(joint.angular_min)),
+            ("Angular Max", lambda joint: _vector(joint.angular_max)),
         ),
     ),
     (
@@ -465,7 +460,7 @@ _JOINT_MEMBERS: dict[str, str] = {
     "jointNameLocal": "name_local",
     "jointNameUniversal": "name_universal",
     "drawMode": "draw_mode",
-    **{attr: member for member, attr in JOINT_VECTORS.values()},
+    **{attr: member for member, attr in MOTION_ATTRIBUTES.items()},
 }
 
 _BODY_ENUM_LABELS: dict[str, tuple[str, dict[int, str]]] = {
@@ -613,7 +608,9 @@ class _InspectorSection(QtWidgets.QWidget):
         label_width: int,
         source: RigidBodyInfo | JointInfo | None,
         commit: Callable[[str, object], None] | None,
-        factories: Mapping[str, Callable[[QtWidgets.QWidget], QtWidgets.QWidget | None]]
+        factories: Mapping[
+            tuple[str, str], Callable[[QtWidgets.QWidget], QtWidgets.QWidget | None]
+        ]
         | None = None,
         navigation: Mapping[str, QtWidgets.QToolButton] | None = None,
     ) -> None:
@@ -650,7 +647,7 @@ class _InspectorSection(QtWidgets.QWidget):
             key.setFixedWidth(label_width)
             key.setObjectName("attributeLabel")
             content.addWidget(key, row, 0)
-            factory = factories.get(name) if factories else None
+            factory = factories.get((title, name)) if factories else None
             if factory is not None:
                 control = factory(self.body)
             elif source is not None and commit is not None:
@@ -707,6 +704,7 @@ class PhysicsInspector(QtWidgets.QWidget):
     """
 
     attributeEdited = QtCore.Signal(str, str, object)
+    jointMotionEdited = QtCore.Signal(str, object)
     displayModeRequested = QtCore.Signal(object, str, int)
     referenceRequested = QtCore.Signal(str, str)
 
@@ -754,6 +752,7 @@ class PhysicsInspector(QtWidgets.QWidget):
         )
         self.scroll_area.setWidget(self._body)
         self._sections: list[_InspectorSection] = []
+        self._joint_motion: JointMotionEditors | None = None
         self._title = ""
         self._header.clear()
         self._header.hide()
@@ -822,6 +821,9 @@ class PhysicsInspector(QtWidgets.QWidget):
 
     def showJoint(self, joint: JointInfo) -> None:
         """Render every PMX field of ``joint``, plus its derived freedom."""
+        motion = JointMotionEditors(
+            joint, lambda edit: self.jointMotionEdited.emit(joint.node, edit)
+        )
         self._render(
             joint.node or joint.name,
             [
@@ -829,6 +831,25 @@ class PhysicsInspector(QtWidgets.QWidget):
                 for title, rows in _JOINT_SECTIONS
             ],
             joint,
+            factories={
+                ("Freedom", "Motion"): motion.preset,
+                ("Freedom", "Linear"): partial(motion.axes, angular=False),
+                ("Freedom", "Angular"): partial(motion.axes, angular=True),
+                ("Limits", "Linear Min"): partial(
+                    motion.limits, angular=False, upper=False
+                ),
+                ("Limits", "Linear Max"): partial(
+                    motion.limits, angular=False, upper=True
+                ),
+                ("Limits", "Angular Min"): partial(
+                    motion.limits, angular=True, upper=False
+                ),
+                ("Limits", "Angular Max"): partial(
+                    motion.limits, angular=True, upper=True
+                ),
+                ("Stiffness", "Linear"): partial(motion.stiffness, angular=False),
+                ("Stiffness", "Angular"): partial(motion.stiffness, angular=True),
+            },
             navigation={
                 "Body A": self._reference_button(
                     joint.node,
@@ -844,6 +865,8 @@ class PhysicsInspector(QtWidgets.QWidget):
                 ),
             },
         )
+        self._joint_motion = motion
+        motion.set_joint(joint)
 
     def _reference_button(
         self, node: str, attribute: str, target: str, action: str
@@ -886,7 +909,7 @@ class PhysicsInspector(QtWidgets.QWidget):
             [node.draw_mode for node in nodes], labels, empty=empty
         )
         factories = {
-            name: partial(
+            ("Display", name): partial(
                 model_draw_mode_control,
                 summary=summary,
                 labels=labels,
@@ -960,6 +983,8 @@ class PhysicsInspector(QtWidgets.QWidget):
             self._refresh_group_icons(source)
         else:
             self._update_sections(_JOINT_SECTIONS, source)
+            if self._joint_motion is not None:
+                self._joint_motion.set_joint(source)
 
     def _update_sections(
         self,
@@ -995,6 +1020,7 @@ class PhysicsInspector(QtWidgets.QWidget):
                 widget.hide()
                 widget.deleteLater()
         self._sections.clear()
+        self._joint_motion = None
 
     def _clear_status(self) -> None:
         """Drop the previous batch report; a re-render must not show stale news."""
@@ -1009,7 +1035,9 @@ class PhysicsInspector(QtWidgets.QWidget):
         source: RigidBodyInfo | JointInfo | None = None,
         *,
         header: str | None = None,
-        factories: Mapping[str, Callable[[QtWidgets.QWidget], QtWidgets.QWidget | None]]
+        factories: Mapping[
+            tuple[str, str], Callable[[QtWidgets.QWidget], QtWidgets.QWidget | None]
+        ]
         | None = None,
         navigation: Mapping[str, QtWidgets.QToolButton] | None = None,
     ) -> None:
@@ -1138,6 +1166,7 @@ class PhysicsPanel(QtWidgets.QWidget):
     selectionChanged = QtCore.Signal(str)
     deleteRequested = QtCore.Signal(list)
     attributeEdited = QtCore.Signal(str, str, object)
+    jointMotionEdited = QtCore.Signal(str, object)
     displayModeRequested = QtCore.Signal(object, str, int)
     referenceRequested = QtCore.Signal(str, str)
 
@@ -1178,6 +1207,7 @@ class PhysicsPanel(QtWidgets.QWidget):
         splitter.addWidget(self._build_list_column())
         self._inspector = PhysicsInspector(self)
         self._inspector.attributeEdited.connect(self.attributeEdited)
+        self._inspector.jointMotionEdited.connect(self.jointMotionEdited)
         self._inspector.displayModeRequested.connect(self.displayModeRequested.emit)
         self._inspector.referenceRequested.connect(self.referenceRequested.emit)
         splitter.addWidget(self._inspector)
@@ -1431,7 +1461,26 @@ class PhysicsPanel(QtWidgets.QWidget):
             if isinstance(source, RigidBodyInfo)
             else _edited_joint(source, attribute, value)
         )
-        if updated is None or updated == source:
+        if updated is not None and updated != source:
+            self._apply_edited_row(updated, attribute)
+
+    def applyJointMotionEdit(self, motion: JointInfo) -> None:
+        """Refresh motion controls and the Freedom summary after a scene write."""
+        source = self._info.row_at(motion.node)
+        if isinstance(source, JointInfo):
+            updated = replace(
+                source,
+                angle_unit=motion.angle_unit,
+                motion_settings=motion.motion_settings,
+                **{member: getattr(motion, member) for member in MOTION_ATTRIBUTES},
+            )
+            self._apply_edited_row(updated, "jointMotionSettings")
+
+    def _apply_edited_row(
+        self, updated: RigidBodyInfo | JointInfo, attribute: str
+    ) -> None:
+        node = updated.node
+        if not node:
             return
         if isinstance(updated, RigidBodyInfo):
             self._models = tuple(

@@ -8,6 +8,7 @@ Maya is stubbed and Qt runs on the ``offscreen`` platform.
 
 from __future__ import annotations
 
+import json
 import os
 import unittest
 from collections.abc import Sequence
@@ -33,6 +34,7 @@ from shiboken6 import isValid
 os.environ["MAYAMMD_DEV"] = "0"
 
 from mmd.maya import physics_draw_modes as pdm
+from mmd.maya.joint_motion import AxisEdit, AxisMotion, MotionPreset
 from mmd.maya.rigid_body_info import (
     JointInfo,
     JointStatus,
@@ -42,7 +44,10 @@ from mmd.maya.rigid_body_info import (
 from mmd.ui import physics_panel as pp
 from mmd.ui import tool_main_widget as tw
 from mmd.ui.collapsible_section import CollapsibleSection
-from mmd.ui.physics_controls import BODY_DRAW_MODE_LABELS, JOINT_DRAW_MODE_LABELS
+from mmd.ui.physics_controls import (
+    BODY_DRAW_MODE_LABELS,
+    JOINT_DRAW_MODE_LABELS,
+)
 from mmd.ui.physics_panel import Grouping, PhysicsPanel, grouped_rows
 
 del os.environ["MAYAMMD_DEV"]
@@ -490,9 +495,16 @@ class TestSelection(_PanelTestBase):
 
     def test_inspector_explains_joint_freedom(self) -> None:
         self._select(1, 0)
-        text = " ".join(_labels(self.panel.inspector))
-        self.assertIn("welded", text)
-        self.assertIn("locked", text)
+        inspector = self.panel.inspector
+        self.assertIn(
+            "welded", inspector.findChild(QtWidgets.QComboBox, "Motion").currentText()
+        )
+        modes = [
+            combo.currentText()
+            for combo in inspector.findChildren(QtWidgets.QComboBox)
+            if combo.accessibleName().endswith(" mode")
+        ]
+        self.assertEqual(modes, ["Locked"] * 6)
 
     def test_sync_highlights_without_re_emitting(self) -> None:
         self.panel.syncSelection([self.joint.node])
@@ -1126,6 +1138,38 @@ class TestNumericPrecision(_PanelTestBase):
                 self.assertEqual(edits, [0.123456789])
                 control.hide()
 
+    def test_numeric_fields_accept_either_decimal_separator(self) -> None:
+        from mmd.ui.physics_controls import ScalarControl
+
+        self.panel.show()
+        for language in (
+            QtCore.QLocale.Language.English,
+            QtCore.QLocale.Language.Polish,
+        ):
+            for decimal in (".", ","):
+                with self.subTest(language=language, decimal=decimal):
+                    edits = []
+                    control = ScalarControl(0.0, 1.0, edits.append, self.panel)
+                    field = control.field
+                    field.setLocale(QtCore.QLocale(language))
+                    control.show()
+                    self.panel.filter_edit.setFocus()
+                    QApplication.processEvents()
+                    field.setFocus()
+                    QApplication.processEvents()
+                    field.selectAll()
+                    QtTest.QTest.keyClicks(field, f"-1{decimal}2345e3")
+                    self.panel.filter_edit.setFocus()
+                    QApplication.processEvents()
+                    self.assertEqual(field.value(), -1234.5)
+                    self.assertEqual(edits, [-1234.5])
+                    self.assertEqual(
+                        field.text(), f"-1234{field.locale().decimalPoint()}500"
+                    )
+                    state, _, _ = field.validate("1,234.5", 7)
+                    self.assertEqual(state, QtGui.QValidator.State.Invalid)
+                    control.hide()
+
     def test_editing_one_vector_axis_preserves_the_other_axes(self) -> None:
         from mmd.ui.physics_controls import attribute_control
 
@@ -1205,6 +1249,8 @@ class TestInspectorStyle(_PanelTestBase):
         self.panel.syncSelection([self.joint.node])
         freedom = self.panel.inspector.sections["Freedom"]
         self.assertEqual(freedom[0], "welded")
+        motion = self.panel.inspector.findChild(QtWidgets.QComboBox, "Motion")
+        self.assertEqual(motion.currentText(), "Custom · welded")
 
     def test_every_section_shares_one_label_and_field_column(self) -> None:
         """Labels and values align, including the edge of the reference row."""
@@ -1312,16 +1358,183 @@ class TestInspectorStyle(_PanelTestBase):
         mask.checkboxes[3].click()
         self.assertEqual(edits.pop(), (self.body.node, "bodyMaskGroup3", True))
 
-    def test_joint_limits_show_the_scene_angle_unit(self) -> None:
-        """The limit editors replace the formatted text, so they carry the unit."""
-        joint = _joint(0, "knee", angle_unit="deg")
+    def test_joint_limits_put_the_scene_angle_unit_in_tooltips(self) -> None:
+        for unit in ("deg", "rad"):
+            joint = _joint(0, "knee", angle_unit=unit)
+            self.panel.showModel(_info([], [joint]))
+            self.panel.syncSelection([joint.node])
+            QCoreApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+            limits = self.panel.inspector.findChild(QtWidgets.QWidget, "Angular Min")
+            self.assertEqual(limits.findChildren(QtWidgets.QLabel), [])
+            fields = limits.findChildren(QtWidgets.QDoubleSpinBox)
+            self.assertEqual(len(fields), 3)
+            self.assertTrue(
+                all(field.toolTip().endswith(f"({unit})") for field in fields)
+            )
+
+    def test_joint_numeric_fields_stay_compact_in_a_wide_inspector(self) -> None:
+        self.panel.resize(1200, 650)
+        self.panel.show()
+        self.panel.syncSelection([self.joint.node])
+        self.panel.findChild(QtWidgets.QSplitter).setSizes([320, 800])
+        QApplication.processEvents()
+        inspector = self.panel.inspector
+        limits = inspector.findChild(QtWidgets.QWidget, "Angular Min")
+        fields = limits.findChildren(QtWidgets.QDoubleSpinBox)
+        self.assertEqual(len(fields), 3)
+        self.assertEqual(fields[0].x(), 0)
+        self.assertGreater(limits.width() - fields[-1].geometry().right(), 30)
+
+    def test_motion_editor_retains_custom_bounds_and_disables_locked_springs(
+        self,
+    ) -> None:
+        joint = _joint(
+            0,
+            "knee",
+            linear_min=(-3.0, 1.0, 0.0),
+            linear_max=(4.0, -1.0, 0.0),
+            linear_stiffness=(2.0, 0.0, 9.0),
+        )
+        edits = []
+        self.panel.jointMotionEdited.connect(lambda *args: edits.append(args))
         self.panel.showModel(_info([], [joint]))
         self.panel.syncSelection([joint.node])
-        limits = self.panel.inspector.findChild(QtWidgets.QWidget, "Angular Min")
-        self.assertIsNotNone(limits)
+        inspector = self.panel.inspector
         self.assertEqual(
-            [label.text() for label in limits.findChildren(QtWidgets.QLabel)], ["deg"]
+            list(inspector.sections),
+            ["Joint", "Bodies", "Freedom", "Limits", "Stiffness", "Display"],
         )
+        sections = {section.header.text(): section for section in inspector._sections}
+        freedom = sections["Freedom"]
+        self.assertEqual(
+            [
+                label.text()
+                for label in freedom.findChildren(QtWidgets.QLabel, "attributeLabel")
+            ],
+            ["Motion", "Linear", "Angular"],
+        )
+        preset = freedom.findChild(QtWidgets.QComboBox, "Motion")
+        linear_modes = freedom.findChild(QtWidgets.QWidget, "Linear").findChildren(
+            QtWidgets.QComboBox
+        )
+        fields = {
+            field.accessibleName(): field
+            for name in ("Limits", "Stiffness")
+            for field in sections[name].findChildren(QtWidgets.QDoubleSpinBox)
+        }
+        self.assertEqual(freedom.findChildren(QtWidgets.QCheckBox), [])
+        self.assertEqual(sections["Stiffness"].findChildren(QtWidgets.QCheckBox), [])
+        self.assertEqual(preset.currentData(), MotionPreset.CUSTOM)
+        self.assertEqual(preset.currentText(), "Custom · translates only")
+        self.assertEqual(
+            [combo.currentData() for combo in linear_modes],
+            [AxisMotion.LIMITED_SPRING, AxisMotion.FREE, AxisMotion.LOCKED],
+        )
+        self.assertEqual(fields["Linear X minimum"].value(), -3.0)
+        self.assertTrue(fields["Linear X minimum"].isEnabled())
+        self.assertFalse(fields["Linear Y minimum"].isEnabled())
+        self.assertEqual(fields["Linear Z stiffness"].value(), 0.0)
+        self.assertEqual(edits, [])
+        linear_x = linear_modes[0]
+        linear_x.activated.emit(linear_x.findData(AxisMotion.LIMITED))
+        self.assertEqual(
+            edits.pop(),
+            (
+                joint.node,
+                AxisEdit(False, 0, "motion", AxisMotion.LIMITED, joint.angle_unit),
+            ),
+        )
+        self.panel.applyJointMotionEdit(
+            replace(joint, linear_stiffness=(0.0, 0.0, 9.0))
+        )
+        self.assertFalse(fields["Linear X stiffness"].isEnabled())
+
+        preset.activated.emit(preset.findData(MotionPreset.WELDED))
+        self.assertEqual(edits.pop(), (joint.node, MotionPreset.WELDED))
+        welded = replace(
+            joint,
+            linear_min=(0.0, 0.0, 0.0),
+            linear_max=(0.0, 0.0, 0.0),
+            motion_settings=json.dumps(
+                {
+                    "preset": "Welded",
+                    "limits": [
+                        joint.linear_min,
+                        joint.linear_max,
+                        joint.angular_min,
+                        joint.angular_max,
+                    ],
+                }
+            ),
+        )
+        self.panel.applyJointMotionEdit(welded)
+        self.assertEqual(preset.currentData(), MotionPreset.WELDED)
+        self.assertEqual(preset.currentText(), "Welded")
+        self.assertTrue(all(not combo.isEnabled() for combo in linear_modes))
+        self.assertFalse(fields["Linear X minimum"].isEnabled())
+        self.assertEqual(linear_x.currentData(), AxisMotion.LOCKED)
+        self.assertEqual(self.panel.inspector.sections["Freedom"][0], "welded")
+
+        translation = replace(
+            welded,
+            linear_min=(1.0, 1.0, 1.0),
+            linear_max=(-1.0, -1.0, -1.0),
+            motion_settings=welded.motion_settings.replace(
+                "Welded", "Translation only"
+            ),
+        )
+        self.panel.applyJointMotionEdit(translation)
+        self.assertTrue(linear_x.isEnabled())
+        self.assertEqual(
+            [linear_x.itemData(index) for index in range(linear_x.count())],
+            [AxisMotion.FREE, AxisMotion.FREE_SPRING],
+        )
+
+        preset.activated.emit(preset.findData(MotionPreset.CUSTOM))
+        self.assertEqual(edits.pop(), (joint.node, MotionPreset.CUSTOM))
+        self.panel.applyJointMotionEdit(joint)
+        self.assertEqual(fields["Linear X minimum"].value(), -3.0)
+        self.assertEqual(fields["Linear X maximum"].value(), 4.0)
+        self.assertEqual(linear_x.currentData(), AxisMotion.LIMITED_SPRING)
+        self.assertTrue(fields["Linear X stiffness"].isEnabled())
+        self.assertEqual(edits, [])
+
+    def test_wheel_scrolls_inspector_over_focused_joint_controls(self) -> None:
+        if not hasattr(QtTest.QTest, "wheelEvent"):
+            self.skipTest("This Qt version has no window-level wheel test helper")
+        joint = _joint(
+            0, "knee", linear_min=(-1.0, 0.0, 0.0), linear_max=(1.0, 0.0, 0.0)
+        )
+        self.panel.resize(850, 300)
+        self.panel.showModel(_info([], [joint]))
+        self.panel.show()
+        self.panel.syncSelection([joint.node])
+        QApplication.processEvents()
+        inspector = self.panel.inspector
+        preset = inspector.findChild(QtWidgets.QComboBox, "Motion")
+        limits = inspector.findChild(QtWidgets.QWidget, "Linear Min")
+        minimum = limits.findChildren(QtWidgets.QDoubleSpinBox)[0]
+        scroll = inspector.scroll_area
+        bar = scroll.verticalScrollBar()
+        edits = []
+        self.panel.jointMotionEdited.connect(lambda *args: edits.append(args))
+        window = self.panel.window()
+        handle = window.windowHandle()
+        for field in (preset, minimum):
+            scroll.ensureWidgetVisible(field)
+            field.setFocus()
+            QApplication.processEvents()
+            before = bar.value()
+            delta = -120 if before < bar.maximum() else 120
+            QtTest.QTest.wheelEvent(
+                handle,
+                field.mapTo(window, field.rect().center()),
+                QtCore.QPoint(0, delta),
+            )
+            self.assertNotEqual(bar.value(), before)
+        self.assertEqual(minimum.value(), -1.0)
+        self.assertEqual(preset.currentData(), MotionPreset.CUSTOM)
+        self.assertEqual(edits, [])
 
     def test_title_stays_fixed_when_details_scroll(self) -> None:
         self.panel.resize(850, 360)
@@ -1398,7 +1611,7 @@ class TestToolWidgetWiring(unittest.TestCase):
 
         widget = self._make_widget()
         callbacks = list(widget._physics_callbacks)
-        self.assertEqual(len(callbacks), 12)
+        self.assertEqual(len(callbacks), 13)
         shiboken6.delete(widget)
         with patch.object(tw.om.MMessage, "removeCallback") as remove:
             widget.cleanup()

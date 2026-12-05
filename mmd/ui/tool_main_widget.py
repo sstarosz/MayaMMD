@@ -14,6 +14,7 @@ from mmd.core.pmx_importer import dump_pmx_to_json, parse_pmx
 from mmd.core.pmx_validate import validate_pmx_model
 from mmd.core.vmd_importer import parse_vmd_file
 from mmd.core.vpd_importer import parse_vpd_file
+from mmd.maya.joint_motion import AxisEdit, MotionPreset, edit_joint_motion
 from mmd.maya.maya_data_types import ResolvedModelData
 from mmd.maya.model_context import ModelContext
 from mmd.maya.model_visibility import (
@@ -89,6 +90,9 @@ if _DEV_RELOAD and "mmd.ui.visibility_panel" in sys.modules:
 if _DEV_RELOAD and "mmd.maya.rigid_body_info" in sys.modules:
     importlib.reload(sys.modules["mmd.maya.rigid_body_info"])
     from mmd.maya.rigid_body_info import read_physics
+if _DEV_RELOAD and "mmd.maya.joint_motion" in sys.modules:
+    importlib.reload(sys.modules["mmd.maya.joint_motion"])
+    from mmd.maya.joint_motion import AxisEdit, MotionPreset, edit_joint_motion
 if _DEV_RELOAD and "mmd.maya.physics_draw_modes" in sys.modules:
     importlib.reload(sys.modules["mmd.maya.physics_draw_modes"])
     from mmd.maya.physics_draw_modes import apply_draw_mode
@@ -276,6 +280,7 @@ class MMMToolWidget(QtWidgets.QWidget):
         self.physics_panel = PhysicsPanel()
         self._physics_edit_refresh_pending = False
         self.physics_panel.attributeEdited.connect(self._on_physics_attribute_edited)
+        self.physics_panel.jointMotionEdited.connect(self._on_joint_motion_edited)
         self._draw_mode_refresh_pending = False
         self._draw_mode_result: DrawModeResult | None = None
         self.physics_panel.displayModeRequested.connect(
@@ -449,6 +454,7 @@ class MMMToolWidget(QtWidgets.QWidget):
                 "Undo",
                 "Redo",
                 "NameChanged",
+                "angularUnitChanged",
             )
         ]
         registrations.append(
@@ -511,6 +517,19 @@ class MMMToolWidget(QtWidgets.QWidget):
         except (RuntimeError, ValueError, TypeError) as exc:
             log.warning("Could not edit %s: %s", plug, exc)
             cmds.warning(str(exc))
+        self._schedule_physics_edit_refresh()
+
+    def _on_joint_motion_edited(self, node: str, edit: MotionPreset | AxisEdit) -> None:
+        try:
+            motion = edit_joint_motion(node, edit)
+        except (RuntimeError, ValueError, TypeError) as exc:
+            log.warning("Could not edit joint motion on %s: %s", node, exc)
+            cmds.warning(str(exc))
+            self._schedule_physics_edit_refresh()
+        else:
+            self.physics_panel.applyJointMotionEdit(motion)
+
+    def _schedule_physics_edit_refresh(self) -> None:
         # Only failed writes need a scene refresh to restore the authoritative
         # value. Successful edits retain their controls, focus and geometry.
         if not self._physics_edit_refresh_pending:
