@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Physics reference navigation.** Open a rigid body's linked bone in Maya's
+  Attribute Editor, or jump from either joint endpoint to its rigid body
+  inspector. The Physics panel switches tabs and reveals hidden rows.
+
 - **Model physics summary.** Select a model heading to see its solver on either tab.
   The Rigid Bodies tab shows body counts by enabled state, physics mode, and collision group.
   The Joints tab shows the joint total and counts by status.

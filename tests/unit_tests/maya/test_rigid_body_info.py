@@ -228,10 +228,15 @@ class _FakeScene:
             return [self.types.get(node, "transform") for node in nodes]
         return self.types.get(nodes, "transform")
 
-    def ls(self, names, long=False, **_kwargs):
-        if not isinstance(names, list):
-            return [names]
-        return list(names)
+    def ls(self, names, long=False, **kwargs):
+        requested = names if isinstance(names, list) else [names]
+        node_type = kwargs.get("exactType")
+        return [
+            path
+            for path, kind in self.types.items()
+            if (node_type is None or kind == node_type)
+            and any(path == name or path.endswith(f"|{name}") for name in requested)
+        ]
 
     def get_attr(self, objects, asString=False, multiIndices=False, **_kwargs):
         if multiIndices:
@@ -387,6 +392,7 @@ class TestRigidBodies(_PhysicsTestBase):
         self.assertEqual(body.name_local, "hip")
         self.assertEqual(body.name_universal, "Hip")
         self.assertEqual(body.bone, "hip_Jnt")
+        self.assertEqual(body.bone_node, f"{scene.root}|{MODEL}_Bones|hip_Jnt")
         self.assertEqual(body.group, 4)
         self.assertEqual(body.collider_label, "Sphere")
         self.assertEqual(body.physics_mode_label, "Physics")
@@ -401,6 +407,34 @@ class TestRigidBodies(_PhysicsTestBase):
         # The data node is the shape; the guide is its parent transform.
         self.assertEqual(body.node, shape)
         self.assertEqual(body.guide, f"{scene.bodies_group}|{MODEL}_hip")
+
+    def test_bone_reference_resolves_duplicate_names_and_disappears_on_deletion(self):
+        scene = self.scene()
+        bone = f"{scene.root}|left|model:hip_Jnt"
+        other = f"{scene.root}|right|model:hip_Jnt"
+        scene.types.update({bone: "joint", other: "joint"})
+        shape = scene.add_body("hip", bone="left|model:hip_Jnt")
+
+        body = rbi.read_physics(scene.root).bodies[0]
+        self.assertEqual(body.bone, "model:hip_Jnt")
+        self.assertEqual(body.bone_node, bone)
+        self.assertEqual(rbi.physics_reference_target(shape, "bodyJoint"), bone)
+
+        del scene.types[bone]
+        del scene.sources[f"{shape}.bodyJoint"]
+        self.assertEqual(rbi.physics_reference_target(shape, "bodyJoint"), "")
+        self.assertEqual(rbi.read_physics(scene.root).bodies[0].bone_node, "")
+
+    def test_bone_reference_ignores_non_joint_connections(self) -> None:
+        scene = self.scene()
+        transform = f"{scene.root}|boneGroup"
+        scene.types[transform] = "transform"
+        shape = scene.add_body("hip", bone=transform)
+
+        body = rbi.read_physics(scene.root).bodies[0]
+        self.assertEqual(body.bone_node, "")
+        self.assertEqual(body.bone, "")
+        self.assertEqual(rbi.physics_reference_target(shape, "bodyJoint"), "")
 
     def test_order_follows_solver_index_not_dag_order(self) -> None:
         """The list must read like PMX Editor, i.e. ``bodyShapes[]`` order."""
@@ -457,8 +491,8 @@ class TestRigidBodies(_PhysicsTestBase):
 class TestJoints(_PhysicsTestBase):
     def test_resolves_both_bodies(self) -> None:
         scene = self.scene()
-        scene.add_body("hip", mode=0)
-        scene.add_body("knee", mode=1)
+        hip = scene.add_body("hip", mode=0)
+        knee = scene.add_body("knee", mode=1)
         node = scene.add_joint("knee_joint", "hip", "knee")
         joint = rbi.read_physics(scene.root).joints[0]
 
@@ -466,6 +500,8 @@ class TestJoints(_PhysicsTestBase):
         self.assertEqual(joint.name, "knee_joint")
         self.assertEqual((joint.body_a_index, joint.body_a), (0, "hip"))
         self.assertEqual((joint.body_b_index, joint.body_b), (1, "knee"))
+        self.assertEqual(rbi.physics_reference_target(node, "jointBodyA"), hip)
+        self.assertEqual(rbi.physics_reference_target(node, "jointBodyB"), knee)
         self.assertEqual(joint.node, node)
         self.assertEqual(
             joint.guide, f"{scene.joints_group}|{MODEL}_knee_joint_Constraint"
