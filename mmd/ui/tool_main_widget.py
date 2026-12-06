@@ -39,7 +39,13 @@ from mmd.maya.vmd_scene_builder import apply_vmd_to_scene
 from mmd.maya.vpd_scene_builder import apply_vpd_pose_to_scene
 from mmd.ui.collapsible_section import CollapsibleSection
 from mmd.ui.morph_tree_widget import MorphTreeWidget
-from mmd.ui.physics_panel import PhysicsPanel, draw_mode_result_text
+from mmd.ui.physics_panel import (
+    AxisEdit,
+    MotionPreset,
+    PhysicsPanel,
+    draw_mode_result_text,
+    edit_joint_motion,
+)
 from mmd.ui.visibility_panel import VisibilityPanel
 
 MORPHS_SECTION_HEIGHT = 440
@@ -99,7 +105,13 @@ if _DEV_RELOAD and "mmd.ui.physics_controls" in sys.modules:
     importlib.reload(sys.modules["mmd.ui.physics_controls"])
 if _DEV_RELOAD and "mmd.ui.physics_panel" in sys.modules:
     importlib.reload(sys.modules["mmd.ui.physics_panel"])
-    from mmd.ui.physics_panel import PhysicsPanel, draw_mode_result_text
+    from mmd.ui.physics_panel import (
+        AxisEdit,
+        MotionPreset,
+        PhysicsPanel,
+        draw_mode_result_text,
+        edit_joint_motion,
+    )
 
 
 # Simple PySide widget (no MayaQWidgetDockableMixin)
@@ -276,6 +288,7 @@ class MMMToolWidget(QtWidgets.QWidget):
         self.physics_panel = PhysicsPanel()
         self._physics_edit_refresh_pending = False
         self.physics_panel.attributeEdited.connect(self._on_physics_attribute_edited)
+        self.physics_panel.jointMotionEdited.connect(self._on_joint_motion_edited)
         self._draw_mode_refresh_pending = False
         self._draw_mode_result: DrawModeResult | None = None
         self.physics_panel.displayModeRequested.connect(
@@ -449,6 +462,7 @@ class MMMToolWidget(QtWidgets.QWidget):
                 "Undo",
                 "Redo",
                 "NameChanged",
+                "angularUnitChanged",
             )
         ]
         registrations.append(
@@ -511,6 +525,19 @@ class MMMToolWidget(QtWidgets.QWidget):
         except (RuntimeError, ValueError, TypeError) as exc:
             log.warning("Could not edit %s: %s", plug, exc)
             cmds.warning(str(exc))
+        self._schedule_physics_edit_refresh()
+
+    def _on_joint_motion_edited(self, node: str, edit: MotionPreset | AxisEdit) -> None:
+        try:
+            motion = edit_joint_motion(node, edit)
+        except (RuntimeError, ValueError, TypeError) as exc:
+            log.warning("Could not edit joint motion on %s: %s", node, exc)
+            cmds.warning(str(exc))
+            self._schedule_physics_edit_refresh()
+        else:
+            self.physics_panel.applyJointMotionEdit(motion)
+
+    def _schedule_physics_edit_refresh(self) -> None:
         # Only failed writes need a scene refresh to restore the authoritative
         # value. Successful edits retain their controls, focus and geometry.
         if not self._physics_edit_refresh_pending:

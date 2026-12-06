@@ -50,6 +50,7 @@ log = logging.getLogger(__name__)
 TYPE_SOLVER = "pmxRigidBodyNode"
 TYPE_BODY_SHAPE = "pmxRigidBodyShape"
 TYPE_JOINT = "pmxRigidBodyJoint"
+JOINT_MOTION_SETTINGS = "jointMotionSettings"
 
 COLLISION_GROUP_COUNT = 16
 """PMX collision groups, and therefore the number of ``bodyMaskGroup`` flags."""
@@ -85,6 +86,12 @@ def _float32(value: float) -> float:
 
 _F32_PI = _float32(math.pi)
 _F32_TWO_PI = _float32(2.0 * math.pi)
+BULLET_MAX_VALUE = 3.4028234663852886e38
+
+
+def has_effective_stiffness(value: float) -> bool:
+    """Whether Bullet can represent this stiffness as finite and nonzero."""
+    return 0.0 < abs(value) <= BULLET_MAX_VALUE and _float32(value) != 0.0
 
 
 def _normalize_angle(radians: float) -> float:
@@ -165,7 +172,7 @@ class JointFreedom:
         return "welded"
 
 
-def _axis_range(
+def describe_axis(
     lower: float, upper: float, stiffness: float, angular: bool
 ) -> AxisRange:
     """One axis of :func:`joint_freedom`.
@@ -180,7 +187,7 @@ def _axis_range(
     )
     kind = range_kind(low, high)
     # A spring on a locked axis has no effect in Bullet, so it is not reported.
-    spring = stiffness != 0.0 and kind is not RangeKind.FIXED
+    spring = kind is not RangeKind.FIXED and has_effective_stiffness(stiffness)
     return AxisRange(low, high, kind, spring)
 
 
@@ -199,14 +206,14 @@ def joint_freedom(
     """
     return JointFreedom(
         linear=(
-            _axis_range(linear_min[0], linear_max[0], linear_stiffness[0], False),
-            _axis_range(linear_min[1], linear_max[1], linear_stiffness[1], False),
-            _axis_range(linear_min[2], linear_max[2], linear_stiffness[2], False),
+            describe_axis(linear_min[0], linear_max[0], linear_stiffness[0], False),
+            describe_axis(linear_min[1], linear_max[1], linear_stiffness[1], False),
+            describe_axis(linear_min[2], linear_max[2], linear_stiffness[2], False),
         ),
         angular=(
-            _axis_range(angular_min[0], angular_max[0], angular_stiffness[0], True),
-            _axis_range(angular_min[1], angular_max[1], angular_stiffness[1], True),
-            _axis_range(angular_min[2], angular_max[2], angular_stiffness[2], True),
+            describe_axis(angular_min[0], angular_max[0], angular_stiffness[0], True),
+            describe_axis(angular_min[1], angular_max[1], angular_stiffness[1], True),
+            describe_axis(angular_min[2], angular_max[2], angular_stiffness[2], True),
         ),
     )
 
@@ -336,6 +343,7 @@ class JointInfo:
     draw_mode: int = 0
     draw_mode_label: str = ""
     status: JointStatus = JointStatus.ACTIVE
+    motion_settings: str = ""
 
     @property
     def name(self) -> str:
@@ -831,6 +839,7 @@ def _read_joints(
         angular_max = columns.vectors("jointAngularMax")
         linear_stiffness = columns.vectors("jointLinearStiffness")
         angular_stiffness = columns.vectors("jointAngularStiffness")
+        motion_settings = columns.texts(JOINT_MOTION_SETTINGS)
         draw_mode = columns.ints("drawMode")
         draw_mode_label = columns.labels("drawMode")
         joints: list[JointInfo] = []
@@ -860,6 +869,7 @@ def _read_joints(
                     draw_mode=draw_mode[index],
                     draw_mode_label=draw_mode_label[index],
                     status=_joint_status(body_a, body_b),
+                    motion_settings=motion_settings[index],
                 )
             )
         return joints

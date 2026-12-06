@@ -37,9 +37,6 @@ GROUP_LABELS = {group: f"Group {group}" for group in range(16)}
 COLLIDER_LABELS = {1: "Box", 2: "Sphere", 3: "Capsule"}
 PHYSICS_MODE_LABELS = {0: "FollowBone", 1: "Physics", 2: "PhysicsBone"}
 
-ANGLE_TRIPLES = ("jointAngularMin", "jointAngularMax")
-"""Joint limit attributes in the scene's angle unit, shown with that unit."""
-
 BODY_SCALARS = {
     "Mass": ("mass", "bodyMass", 10.0),
     "Move Attenuation": ("linear_damping", "bodyLinearDamping", 1.0),
@@ -51,14 +48,6 @@ BODY_VECTORS = {
     "Shape Size": ("shape_size", "bodyShapeSize"),
     "Rest Translate": ("rest_translate", "bodyRestTranslate"),
     "Rest Rotate": ("rest_rotate", "bodyRestRotate"),
-}
-JOINT_VECTORS = {
-    "Linear Min": ("linear_min", "jointLinearMin"),
-    "Linear Max": ("linear_max", "jointLinearMax"),
-    "Angular Min": ("angular_min", "jointAngularMin"),
-    "Angular Max": ("angular_max", "jointAngularMax"),
-    "Linear": ("linear_stiffness", "jointLinearStiffness"),
-    "Angular": ("angular_stiffness", "jointAngularStiffness"),
 }
 
 
@@ -79,31 +68,65 @@ def _group_icon(group: int, body: RigidBodyInfo | None = None) -> QtGui.QIcon:
     return QtGui.QIcon(pixmap)
 
 
+class _ScrollThroughComboBox(QtWidgets.QComboBox):
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        event.ignore()
+
+
+class _ScrollThroughSlider(QtWidgets.QSlider):
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        event.ignore()
+
+
 class PrecisionSpinBox(QtWidgets.QDoubleSpinBox):
     """Three display decimals, with round-trip precision while editing."""
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        event.ignore()
 
     def textFromValue(self, value: float) -> str:
         if self.hasFocus():
             # repr is the shortest decimal that round-trips to this double.
             return repr(value).replace(".", self.locale().decimalPoint())
-        return self.locale().toString(0.0 if abs(value) < 0.0005 else value, "f", 3)
+        return self._number_locale().toString(
+            0.0 if abs(value) < 0.0005 else value, "f", 3
+        )
 
     def valueFromText(self, text: str) -> float:
         # Qt may interpret the rounded display when focus/steps change. That
         # display must never replace the underlying, higher-precision value.
         if text == self.textFromValue(self.value()):
             return self.value()
-        value, _ok = cast("tuple[float, bool]", self.locale().toDouble(text))
-        return value
-
-    def validate(self, text: str, position: int):
-        validator = QtGui.QDoubleValidator(self.minimum(), self.maximum(), 323)
-        validator.setLocale(self.locale())
-        validator.setNotation(QtGui.QDoubleValidator.Notation.ScientificNotation)
-        return cast(
-            "tuple[QtGui.QValidator.State, str, int]",
-            validator.validate(text, position),
+        locale = self._number_locale()
+        value, ok = cast(
+            "tuple[float, bool]", locale.toDouble(self._decimal_text(text, locale))
         )
+        return value if ok else self.value()
+
+    def validate(
+        self, text: str, position: int
+    ) -> tuple[QtGui.QValidator.State, str, int]:
+        locale = self._number_locale()
+        validator = QtGui.QDoubleValidator(self.minimum(), self.maximum(), 323)
+        validator.setLocale(locale)
+        validator.setNotation(QtGui.QDoubleValidator.Notation.ScientificNotation)
+        state, _, _ = validator.validate(self._decimal_text(text, locale), position)
+        return state, text, position
+
+    def _number_locale(self) -> QtCore.QLocale:
+        # A single comma or dot is always a decimal separator in these fields.
+        locale = self.locale()
+        locale.setNumberOptions(
+            locale.numberOptions()
+            | QtCore.QLocale.NumberOption.OmitGroupSeparator
+            | QtCore.QLocale.NumberOption.RejectGroupSeparator
+        )
+        return locale
+
+    @staticmethod
+    def _decimal_text(text: str, locale: QtCore.QLocale) -> str:
+        decimal = locale.decimalPoint()
+        return text.replace(".", decimal).replace(",", decimal)
 
     def focusInEvent(self, event: QtGui.QFocusEvent) -> None:
         self.lineEdit().setText(
@@ -117,7 +140,9 @@ class PrecisionSpinBox(QtWidgets.QDoubleSpinBox):
         self.lineEdit().setText(self.textFromValue(self.value()))
 
 
-def _number(value: float, parent: QtWidgets.QWidget) -> QtWidgets.QDoubleSpinBox:
+def _number(
+    value: float, parent: QtWidgets.QWidget, *, compact: bool = False
+) -> QtWidgets.QDoubleSpinBox:
     field = PrecisionSpinBox(parent)
     field.setRange(-1e100, 1e100)
     # Keep the full double range, including tiny values. Display precision is
@@ -129,6 +154,8 @@ def _number(value: float, parent: QtWidgets.QWidget) -> QtWidgets.QDoubleSpinBox
     field.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft)
     field.setValue(value)
     field.setMinimumWidth(0)
+    if compact:
+        field.setMaximumWidth(field.fontMetrics().horizontalAdvance("-1234.000") + 16)
     field.setSizePolicy(
         QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed
     )
@@ -155,7 +182,7 @@ class ScalarControl(QtWidgets.QWidget):
         if minimum is not None:
             # Keep legacy values visible without changing the scene on display.
             self.field.setMinimum(min(minimum, value))
-        self.slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal, self)
+        self.slider = _ScrollThroughSlider(QtCore.Qt.Orientation.Horizontal, self)
         self.slider.setRange(0, 1000)
         self._low = min(0.0, value) if minimum is None else minimum
         self._high = max(maximum, value) if minimum is None else maximum
@@ -238,7 +265,7 @@ def attribute_control(
         return _name_control(source, name, parent, commit)
     if isinstance(source, RigidBodyInfo):
         return _body_control(source, section, name, parent, commit)
-    return _joint_control(source, section, name, parent, commit)
+    return _joint_control(source, name, parent, commit)
 
 
 def _name_control(
@@ -310,7 +337,6 @@ def _body_control(
 
 def _joint_control(
     joint: JointInfo,
-    section: str,
     name: str,
     parent: QtWidgets.QWidget,
     commit: Callable,
@@ -323,10 +349,6 @@ def _joint_control(
             "Read-only: status is derived from the connected bodies, "
             "their enabled states, and their physics modes.",
         )
-    # "Freedom" describes the limits the joint resolves to; "Limits" and
-    # "Stiffness" hold the stored triples.  Only the latter are editable.
-    if section != "Freedom" and name in JOINT_VECTORS:
-        return _vector_control(joint, JOINT_VECTORS[name], name, parent, commit)
     if name == "Draw Mode":
         return _enum_control(
             joint.draw_mode, "drawMode", JOINT_DRAW_MODE_LABELS, parent, commit
@@ -335,7 +357,7 @@ def _joint_control(
 
 
 def _vector_control(
-    source: RigidBodyInfo | JointInfo,
+    source: RigidBodyInfo,
     mapping: tuple[str, str],
     name: str,
     parent: QtWidgets.QWidget,
@@ -361,10 +383,6 @@ def _vector_control(
         field.setToolTip(f"{name} {axis}")
         layout.addWidget(field)
         field.editingFinished.connect(entered)
-    if attr in ANGLE_TRIPLES:
-        unit = QtWidgets.QLabel(getattr(source, "angle_unit", ""), widget)
-        unit.setToolTip(f"{name} in the scene's angle unit")
-        layout.addWidget(unit)
     return widget
 
 
@@ -374,7 +392,7 @@ def _readonly_enum(
     parent: QtWidgets.QWidget,
     explanation: str,
 ) -> QtWidgets.QComboBox:
-    combo = QtWidgets.QComboBox(parent)
+    combo = _ScrollThroughComboBox(parent)
     for key, label in choices.items():
         combo.addItem(label, key)
     if value not in choices:
@@ -398,7 +416,7 @@ def _enum_control(
     commit: Callable,
     body: RigidBodyInfo | None = None,
 ) -> QtWidgets.QWidget:
-    combo = QtWidgets.QComboBox(parent)
+    combo = _ScrollThroughComboBox(parent)
     combo.setMinimumWidth(0)
     combo.setSizePolicy(
         QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed
@@ -445,7 +463,7 @@ def model_draw_mode_control(
     commit: Callable[[int], None],
 ) -> QtWidgets.QComboBox:
     """Display the aggregate value and offer only valid modes for this node type."""
-    combo = QtWidgets.QComboBox(parent)
+    combo = _ScrollThroughComboBox(parent)
     combo.setMinimumWidth(0)
     combo.setSizePolicy(
         QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed
