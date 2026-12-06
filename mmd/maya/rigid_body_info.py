@@ -86,6 +86,12 @@ def _float32(value: float) -> float:
 
 _F32_PI = _float32(math.pi)
 _F32_TWO_PI = _float32(2.0 * math.pi)
+BULLET_MAX_VALUE = 3.4028234663852886e38
+
+
+def has_effective_stiffness(value: float) -> bool:
+    """Whether Bullet can represent this stiffness as finite and nonzero."""
+    return 0.0 < abs(value) <= BULLET_MAX_VALUE and _float32(value) != 0.0
 
 
 def _normalize_angle(radians: float) -> float:
@@ -181,7 +187,7 @@ def describe_axis(
     )
     kind = range_kind(low, high)
     # A spring on a locked axis has no effect in Bullet, so it is not reported.
-    spring = stiffness != 0.0 and kind is not RangeKind.FIXED
+    spring = kind is not RangeKind.FIXED and has_effective_stiffness(stiffness)
     return AxisRange(low, high, kind, spring)
 
 

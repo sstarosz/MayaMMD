@@ -153,7 +153,7 @@ These attributes make the model self-describing for fast root discovery and UI d
 > to move the constraint.
 >
 > The Physics panel adds the hidden string attribute `jointMotionSettings`
-> when it needs to store an applied preset, the custom limits it replaced,
+> when it needs to store the active preset, the saved limits for each preset,
 > or stiffness values for springs switched off in the panel. Saved angular
 > limits use radians. The solver continues to use the limits and stiffness
 > in the `joint` compound.

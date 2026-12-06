@@ -51,6 +51,7 @@ from mmd.maya.physics_draw_modes import (
     DrawModeResult,
 )
 from mmd.maya.rigid_body_info import (
+    BULLET_MAX_VALUE,
     COLLISION_GROUP_COUNT,
     JOINT_MOTION_SETTINGS,
     TYPE_JOINT,
@@ -61,6 +62,7 @@ from mmd.maya.rigid_body_info import (
     RigidBodyInfo,
     angle_to_radians,
     describe_axis,
+    has_effective_stiffness,
     refresh_joint_bodies,
 )
 from mmd.ui.collapsible_section import SectionHeader
@@ -636,7 +638,6 @@ class AxisEdit:
 
 
 _LIMITS = ("linear_min", "linear_max", "angular_min", "angular_max")
-_MAX_BULLET_VALUE = 3.4028234663852886e38
 
 
 def _settings(text: str) -> dict:
@@ -647,8 +648,16 @@ def _settings(text: str) -> dict:
     return settings if isinstance(settings, dict) else {}
 
 
-def _custom_limits(settings: dict) -> list:
-    limits = settings.get("limits", [])
+def _preset_history(settings: dict) -> dict:
+    limits = settings.get("limits")
+    if isinstance(limits, dict):
+        return limits
+    # Earlier versions saved only the Custom limits.
+    return {MotionPreset.CUSTOM.value: limits} if isinstance(limits, list) else {}
+
+
+def _saved_limits(history: dict, preset: MotionPreset) -> list[list[float]]:
+    limits = history.get(preset.value)
     if (
         isinstance(limits, list)
         and len(limits) == len(_LIMITS)
@@ -696,7 +705,9 @@ def motion_preset(joint: JointInfo) -> MotionPreset:
         preset = MotionPreset(settings.get("preset"))
     except ValueError:
         return MotionPreset.CUSTOM
-    if preset is MotionPreset.CUSTOM or not _custom_limits(settings):
+    if preset is MotionPreset.CUSTOM or not _saved_limits(
+        _preset_history(settings), MotionPreset.CUSTOM
+    ):
         return MotionPreset.CUSTOM
     freedom = joint.freedom
     for angular, lower, upper, axes in (
@@ -720,14 +731,13 @@ def _edit_preset(
     current = motion_preset(joint)
     if current is preset:
         return
-    if preset is MotionPreset.CUSTOM:
-        bounds = settings.pop("limits")
-        settings.pop("preset")
-    else:
-        if current is MotionPreset.CUSTOM:
-            settings["limits"] = _canonical_limits(joint)
-        settings["preset"] = preset.value
-        bounds = [[value] * 3 for value in _preset_limits(preset)]
+    history = _preset_history(settings)
+    history[current.value] = _canonical_limits(joint)
+    settings["limits"] = history
+    settings["preset"] = preset.value
+    bounds = _saved_limits(history, preset) or [
+        [value] * 3 for value in _preset_limits(preset)
+    ]
     for member, values in zip(_LIMITS, bounds, strict=True):
         vectors[member] = (
             [_radians_to_scene(value, joint.angle_unit) for value in values]
@@ -775,13 +785,11 @@ def _edit_axis(
         if not isinstance(saved, dict):
             saved = {}
         key = group + "XYZ"[axis]
-        if motion.spring and stiffness[axis] == 0.0:
+        if motion.spring and not has_effective_stiffness(stiffness[axis]):
             previous = saved.get(key, 1.0)
             stiffness[axis] = (
                 previous
-                if type(previous) in (float, int)
-                and math.isfinite(previous)
-                and previous
+                if type(previous) in (float, int) and has_effective_stiffness(previous)
                 else 1.0
             )
         elif not motion.spring and stiffness[axis] != 0.0:
@@ -801,7 +809,7 @@ def _edit_axis(
             raise ValueError("Enter a numeric joint limit.")
         value = float(edit.value)
         solver_value = angle_to_radians(value, unit) if edit.angular else value
-        if not abs(solver_value) <= _MAX_BULLET_VALUE:
+        if not abs(solver_value) <= BULLET_MAX_VALUE:
             raise ValueError("The limit exceeds the solver's numeric range.")
         (lower if edit.field == "lower" else upper)[axis] = value
         low, high = lower[axis], upper[axis]
@@ -822,9 +830,9 @@ def _edit_axis(
         if not isinstance(edit.value, (float, int)):
             raise ValueError("Enter a numeric spring stiffness.")
         value = float(edit.value)
-        if stiffness[axis] == 0.0 or not 0.0 < abs(value) <= _MAX_BULLET_VALUE:
+        if not summary.spring or not has_effective_stiffness(value):
             raise ValueError(
-                "An enabled spring needs nonzero stiffness. Select a motion without a spring to turn it off."
+                "Enter a stiffness that is finite and nonzero at Bullet's precision."
             )
         stiffness[axis] = value
     else:
@@ -941,8 +949,8 @@ class _JointMotionEditors:
         combo.setToolTip(
             "Welded locks all axes at zero. Translation only opens the linear "
             "axes and Rotation only opens the angular axes. Open axes can be "
-            "limited or free. Custom restores the prior limits and allows "
-            "independent axis edits."
+            "limited or free. Each preset remembers its limits. "
+            "Custom also allows independent axis edits."
         )
         combo.activated.connect(lambda index: self._commit(combo.itemData(index)))
 

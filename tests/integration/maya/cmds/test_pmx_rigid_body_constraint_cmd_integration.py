@@ -908,6 +908,34 @@ def test_joint_motion_presets():
                 approx_equal_tuple(restored.angular_max, (0.25, 0.3, -0.1)),
                 "custom angular limits survive preset edits",
             )
+        cmds.currentUnit(angle="deg")
+        translation = edit_joint_motion(joint, MotionPreset.TRANSLATION)
+        assert_eq(translation.linear_max, (2.5, -1.0, -1.0), "saved translation")
+        edit_joint_motion(joint, MotionPreset.WELDED)
+        edit_joint_motion(joint, MotionPreset.ROTATION)
+        assert_true(
+            approx_equal_tuple(
+                get_angle3_radians(f"{joint}.jointAngularMax"), (0.4, -1.0, -1.0)
+            ),
+            "saved rotation in a different angle unit",
+        )
+        cmds.undo()
+        assert_eq(
+            motion_preset(read_joints(group)[0]),
+            MotionPreset.WELDED,
+            "undo preset switch",
+        )
+        cmds.redo()
+        assert_eq(
+            motion_preset(read_joints(group)[0]),
+            MotionPreset.ROTATION,
+            "redo preset switch",
+        )
+        assert_eq(
+            edit_joint_motion(joint, MotionPreset.TRANSLATION).linear_max,
+            translation.linear_max,
+            "preset limits survive further switches and undo/redo",
+        )
     finally:
         cmds.currentUnit(angle=original_unit)
     return True
@@ -917,7 +945,7 @@ def test_joint_motion_axes_and_springs():
     """Axis edits use wrapped angles and spring toggles restore stiffness."""
     import math
 
-    from mmd.maya.rigid_body_info import RangeKind
+    from mmd.maya.rigid_body_info import RangeKind, read_joints
     from mmd.ui.physics_panel import (
         AxisEdit,
         AxisMotion,
@@ -925,7 +953,7 @@ def test_joint_motion_axes_and_springs():
         edit_joint_motion,
     )
 
-    _group, solver, _ja, _jb = _make_physics_scene()
+    group, solver, _ja, _jb = _make_physics_scene()
     _add_bodies(solver, 2)
     cmds.pmxRigidBodyConstraint(solver, bodyA=0, bodyB=1)
     joint = _joint_at(solver, 0)
@@ -1002,6 +1030,25 @@ def test_joint_motion_axes_and_springs():
     assert_true(
         edit_joint_motion(joint, MotionPreset.CUSTOM).freedom.angular[1].spring,
         "restored movable spring",
+    )
+    try:
+        spring("stiffness", 1e-50)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("A stiffness that rounds to zero should be rejected.")
+    stiffness_plug = f"{joint}.jointAngularStiffness1"
+    assert_eq(cmds.getAttr(stiffness_plug), 12.5, "invalid edit preserves stiffness")
+    cmds.setAttr(stiffness_plug, 1e-50)
+    assert_true(
+        not read_joints(group)[0].freedom.angular[1].spring,
+        "tiny legacy spring is ineffective",
+    )
+    assert_eq(cmds.getAttr(stiffness_plug), 1e-50, "reading preserves a legacy value")
+    assert_eq(
+        spring("motion", AxisMotion.FREE_SPRING).angular_stiffness[1],
+        12.5,
+        "effective stiffness is restored",
     )
     return True
 
