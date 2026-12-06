@@ -282,8 +282,9 @@ class JointMotionEditors:
             combo.addItem(preset.value, preset)
         combo.setToolTip(
             "Welded locks all axes at zero. Translation only opens the linear "
-            "axes and Rotation only opens the angular axes. Custom restores "
-            "the prior limits and allows independent axis edits."
+            "axes and Rotation only opens the angular axes. Open axes can be "
+            "limited or free. Custom restores the prior limits and allows "
+            "independent axis edits."
         )
         combo.activated.connect(lambda index: self._commit(combo.itemData(index)))
 
@@ -327,7 +328,10 @@ class JointMotionEditors:
                     motion
                     for motion in AxisMotion
                     if self._preset is MotionPreset.CUSTOM
-                    or motion.kind is summary.kind
+                    or (
+                        (motion.kind is not RangeKind.FIXED)
+                        == self._preset.allows_axis(angular=angular)
+                    )
                 ]
                 if choices != [combo.itemData(index) for index in range(combo.count())]:
                     combo.clear()
@@ -337,7 +341,7 @@ class JointMotionEditors:
                 combo.setEnabled(len(choices) > 1)
                 combo.setToolTip(
                     f"{axis_name}: {current.label}. "
-                    "Custom allows individual limit edits. "
+                    "Custom allows locking and unlocking individual axes. "
                     "Selecting a spring restores its previous stiffness."
                 )
 
@@ -372,7 +376,7 @@ class JointMotionEditors:
                 summary = getattr(self._freedom, group)[axis]
                 field.setEnabled(
                     summary.kind is RangeKind.LIMITED
-                    and self._preset is MotionPreset.CUSTOM
+                    and self._preset.allows_axis(angular=angular)
                 )
 
             self._refreshers.append(refresh)

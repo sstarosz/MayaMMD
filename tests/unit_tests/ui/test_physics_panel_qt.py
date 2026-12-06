@@ -1487,8 +1487,21 @@ class TestInspectorStyle(_PanelTestBase):
         self.assertTrue(linear_x.isEnabled())
         self.assertEqual(
             [linear_x.itemData(index) for index in range(linear_x.count())],
-            [AxisMotion.FREE, AxisMotion.FREE_SPRING],
+            [
+                AxisMotion.LIMITED,
+                AxisMotion.LIMITED_SPRING,
+                AxisMotion.FREE,
+                AxisMotion.FREE_SPRING,
+            ],
         )
+        self.panel.applyJointMotionEdit(
+            replace(
+                translation, linear_min=(-1.0, 1.0, 1.0), linear_max=(1.0, -1.0, -1.0)
+            )
+        )
+        self.assertEqual(preset.currentData(), MotionPreset.TRANSLATION)
+        self.assertTrue(fields["Linear X minimum"].isEnabled())
+        self.assertFalse(fields["Angular X minimum"].isEnabled())
 
         preset.activated.emit(preset.findData(MotionPreset.CUSTOM))
         self.assertEqual(edits.pop(), (joint.node, MotionPreset.CUSTOM))

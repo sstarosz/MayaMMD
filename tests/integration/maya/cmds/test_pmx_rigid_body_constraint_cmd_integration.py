@@ -795,7 +795,13 @@ def test_joint_gallery_effective_modes():
 
 def test_joint_motion_presets():
     """Presets feed the native solver and restore a mixed custom configuration."""
-    from mmd.maya.joint_motion import MotionPreset, edit_joint_motion, motion_preset
+    from mmd.maya.joint_motion import (
+        AxisEdit,
+        AxisMotion,
+        MotionPreset,
+        edit_joint_motion,
+        motion_preset,
+    )
     from mmd.maya.rigid_body_info import RangeKind, read_joints
 
     group, solver, _ja, _jb = _make_physics_scene()
@@ -862,6 +868,46 @@ def test_joint_motion_presets():
             approx_equal_tuple(restored.angular_max, (0.25, 0.3, -0.1)),
             "restored angular maximum",
         )
+        for selected, angular, expected_upper in (
+            (MotionPreset.TRANSLATION, False, 2.5),
+            (MotionPreset.ROTATION, True, 0.4),
+        ):
+            edit_joint_motion(joint, selected)
+            edit_joint_motion(
+                joint, AxisEdit(angular, 0, "motion", AxisMotion.LIMITED_SPRING, "rad")
+            )
+            edited = edit_joint_motion(
+                joint, AxisEdit(angular, 0, "upper", expected_upper, "rad")
+            )
+            moving, locked = (
+                (edited.freedom.angular, edited.freedom.linear)
+                if angular
+                else (edited.freedom.linear, edited.freedom.angular)
+            )
+            assert_eq(
+                motion_preset(edited), selected, "editing limits preserves the preset"
+            )
+            assert_eq(
+                moving[0].kind, RangeKind.LIMITED, "preset supports limited motion"
+            )
+            assert_true(
+                abs(moving[0].upper - expected_upper) < 1e-6, "edited upper limit"
+            )
+            assert_true(moving[0].spring, "limited motion can use a spring")
+            assert_true(
+                all(axis.kind is RangeKind.FIXED for axis in locked),
+                "other axes stay locked",
+            )
+            restored = edit_joint_motion(joint, MotionPreset.CUSTOM)
+            assert_eq(
+                restored.linear_min,
+                (-2.0, 1.0, 0.0),
+                "custom linear limits survive preset edits",
+            )
+            assert_true(
+                approx_equal_tuple(restored.angular_max, (0.25, 0.3, -0.1)),
+                "custom angular limits survive preset edits",
+            )
     finally:
         cmds.currentUnit(angle=original_unit)
     return True

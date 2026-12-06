@@ -24,6 +24,12 @@ class MotionPreset(Enum):
     TRANSLATION = "Translation only"
     ROTATION = "Rotation only"
 
+    def allows_axis(self, *, angular: bool) -> bool:
+        return self in (
+            MotionPreset.CUSTOM,
+            MotionPreset.ROTATION if angular else MotionPreset.TRANSLATION,
+        )
+
 
 class AxisMotion(Enum):
     LOCKED = RangeKind.FIXED, False
@@ -127,13 +133,15 @@ def motion_preset(joint: JointInfo) -> MotionPreset:
         return MotionPreset.CUSTOM
     if preset is MotionPreset.CUSTOM or not _custom_limits(settings):
         return MotionPreset.CUSTOM
-    for bounds, expected in zip(
-        _canonical_limits(joint), _preset_limits(preset), strict=True
+    freedom = joint.freedom
+    for angular, lower, upper, axes in (
+        (False, joint.linear_min, joint.linear_max, freedom.linear),
+        (True, joint.angular_min, joint.angular_max, freedom.angular),
     ):
-        if any(
-            not math.isclose(value, expected, rel_tol=1e-14, abs_tol=0.0)
-            for value in bounds
-        ):
+        if preset.allows_axis(angular=angular):
+            if any(axis.kind is RangeKind.FIXED for axis in axes):
+                return MotionPreset.CUSTOM
+        elif any((*lower, *upper)):
             return MotionPreset.CUSTOM
     return preset
 
@@ -184,8 +192,11 @@ def _edit_axis(
         if motion.value == (kind, summary.spring):
             return
         if motion.kind is not kind:
-            if motion_preset(joint) is not MotionPreset.CUSTOM:
-                raise ValueError("Switch to Custom to edit individual joint limits.")
+            preset = motion_preset(joint)
+            if not preset.allows_axis(angular=edit.angular) or (
+                preset is not MotionPreset.CUSTOM and motion.kind is RangeKind.FIXED
+            ):
+                raise ValueError("Switch to Custom to change which axes can move.")
             if motion.kind is RangeKind.FIXED:
                 lower[axis] = upper[axis] = 0.0
             elif motion.kind is RangeKind.FREE:
@@ -215,8 +226,8 @@ def _edit_axis(
         return
 
     if edit.field in ("lower", "upper"):
-        if motion_preset(joint) is not MotionPreset.CUSTOM:
-            raise ValueError("Switch to Custom to edit individual joint limits.")
+        if not motion_preset(joint).allows_axis(angular=edit.angular):
+            raise ValueError("The selected preset locks this axis.")
         if edit.angular and edit.angle_unit != unit:
             raise ValueError(
                 "The scene angle unit changed. Re-enter the angle in the current unit."
