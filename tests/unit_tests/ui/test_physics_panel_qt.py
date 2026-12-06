@@ -34,7 +34,6 @@ from shiboken6 import isValid
 os.environ["MAYAMMD_DEV"] = "0"
 
 from mmd.maya import physics_draw_modes as pdm
-from mmd.maya.joint_motion import AxisEdit, AxisMotion, MotionPreset
 from mmd.maya.rigid_body_info import (
     JointInfo,
     JointStatus,
@@ -48,7 +47,14 @@ from mmd.ui.physics_controls import (
     BODY_DRAW_MODE_LABELS,
     JOINT_DRAW_MODE_LABELS,
 )
-from mmd.ui.physics_panel import Grouping, PhysicsPanel, grouped_rows
+from mmd.ui.physics_panel import (
+    AxisEdit,
+    AxisMotion,
+    Grouping,
+    MotionPreset,
+    PhysicsPanel,
+    grouped_rows,
+)
 
 del os.environ["MAYAMMD_DEV"]
 

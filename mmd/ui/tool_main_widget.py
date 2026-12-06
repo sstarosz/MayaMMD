@@ -14,7 +14,6 @@ from mmd.core.pmx_importer import dump_pmx_to_json, parse_pmx
 from mmd.core.pmx_validate import validate_pmx_model
 from mmd.core.vmd_importer import parse_vmd_file
 from mmd.core.vpd_importer import parse_vpd_file
-from mmd.maya.joint_motion import AxisEdit, MotionPreset, edit_joint_motion
 from mmd.maya.maya_data_types import ResolvedModelData
 from mmd.maya.model_context import ModelContext
 from mmd.maya.model_visibility import (
@@ -40,7 +39,13 @@ from mmd.maya.vmd_scene_builder import apply_vmd_to_scene
 from mmd.maya.vpd_scene_builder import apply_vpd_pose_to_scene
 from mmd.ui.collapsible_section import CollapsibleSection
 from mmd.ui.morph_tree_widget import MorphTreeWidget
-from mmd.ui.physics_panel import PhysicsPanel, draw_mode_result_text
+from mmd.ui.physics_panel import (
+    AxisEdit,
+    MotionPreset,
+    PhysicsPanel,
+    draw_mode_result_text,
+    edit_joint_motion,
+)
 from mmd.ui.visibility_panel import VisibilityPanel
 
 MORPHS_SECTION_HEIGHT = 440
@@ -90,9 +95,6 @@ if _DEV_RELOAD and "mmd.ui.visibility_panel" in sys.modules:
 if _DEV_RELOAD and "mmd.maya.rigid_body_info" in sys.modules:
     importlib.reload(sys.modules["mmd.maya.rigid_body_info"])
     from mmd.maya.rigid_body_info import read_physics
-if _DEV_RELOAD and "mmd.maya.joint_motion" in sys.modules:
-    importlib.reload(sys.modules["mmd.maya.joint_motion"])
-    from mmd.maya.joint_motion import AxisEdit, MotionPreset, edit_joint_motion
 if _DEV_RELOAD and "mmd.maya.physics_draw_modes" in sys.modules:
     importlib.reload(sys.modules["mmd.maya.physics_draw_modes"])
     from mmd.maya.physics_draw_modes import apply_draw_mode
@@ -103,7 +105,13 @@ if _DEV_RELOAD and "mmd.ui.physics_controls" in sys.modules:
     importlib.reload(sys.modules["mmd.ui.physics_controls"])
 if _DEV_RELOAD and "mmd.ui.physics_panel" in sys.modules:
     importlib.reload(sys.modules["mmd.ui.physics_panel"])
-    from mmd.ui.physics_panel import PhysicsPanel, draw_mode_result_text
+    from mmd.ui.physics_panel import (
+        AxisEdit,
+        MotionPreset,
+        PhysicsPanel,
+        draw_mode_result_text,
+        edit_joint_motion,
+    )
 
 
 # Simple PySide widget (no MayaQWidgetDockableMixin)
