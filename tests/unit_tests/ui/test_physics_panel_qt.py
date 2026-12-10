@@ -1555,6 +1555,46 @@ class TestInspectorStyle(_PanelTestBase):
         self.assertEqual(preset.currentData(), MotionPreset.CUSTOM)
         self.assertEqual(edits, [])
 
+    def test_wheel_does_not_focus_inspector_fields(self) -> None:
+        """Scrolling past a field must not activate it, only a click or Tab."""
+        if not hasattr(QtTest.QTest, "wheelEvent"):
+            self.skipTest("This Qt version has no window-level wheel test helper")
+        joint = _joint(
+            0, "knee", linear_min=(-1.0, 0.0, 0.0), linear_max=(1.0, 0.0, 0.0)
+        )
+        self.panel.resize(850, 300)
+        self.panel.showModel(_info([self.body], [joint]))
+        self.panel.show()
+        self.panel.activateWindow()
+        inspector = self.panel.inspector
+        window = self.panel.window()
+        checked = set()
+        for node in (self.body.node, joint.node):
+            self.panel.syncSelection([node])
+            QApplication.processEvents()
+            for kind in (
+                QtWidgets.QComboBox,
+                QtWidgets.QDoubleSpinBox,
+                QtWidgets.QSlider,
+            ):
+                for field in inspector.findChildren(kind):
+                    if not field.isEnabled() or not field.isVisible():
+                        continue
+                    inspector.scroll_area.ensureWidgetVisible(field)
+                    inspector.scroll_area.setFocus()
+                    QApplication.processEvents()
+                    self.assertTrue(inspector.scroll_area.hasFocus())
+                    QtTest.QTest.wheelEvent(
+                        window.windowHandle(),
+                        field.mapTo(window, field.rect().center()),
+                        QtCore.QPoint(0, -120),
+                    )
+                    QApplication.processEvents()
+                    with self.subTest(kind=kind.__name__, field=field.accessibleName()):
+                        self.assertFalse(field.hasFocus())
+                    checked.add(kind)
+        self.assertEqual(len(checked), 3)
+
     def test_title_stays_fixed_when_details_scroll(self) -> None:
         self.panel.resize(850, 360)
         self.panel.show()

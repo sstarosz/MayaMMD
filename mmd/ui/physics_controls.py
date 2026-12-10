@@ -69,6 +69,11 @@ def _group_icon(group: int, body: RigidBodyInfo | None = None) -> QtGui.QIcon:
 
 
 class _ScrollThroughComboBox(QtWidgets.QComboBox):
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        # Qt's default also focuses the field on wheel, even when it is ignored.
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+
     def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
         event.ignore()
 
@@ -80,6 +85,11 @@ class _ScrollThroughSlider(QtWidgets.QSlider):
 
 class PrecisionSpinBox(QtWidgets.QDoubleSpinBox):
     """Three display decimals, with round-trip precision while editing."""
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        # Qt's default also focuses the field on wheel, even when it is ignored.
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
 
     def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
         event.ignore()

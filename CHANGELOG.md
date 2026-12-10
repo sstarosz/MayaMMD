@@ -18,8 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps the range's width. Each axis dropdown also controls its spring. Turning
   a spring off stores its stiffness for reuse. New stiffness values must be
   above zero; imported negative values are kept.
-  The mouse wheel scrolls over editable fields, and numeric inputs accept a
-  decimal dot or comma.
+  The mouse wheel scrolls over editable fields without changing or activating
+  them, and numeric inputs accept a decimal dot or comma.
 
 - **Physics reference navigation.** Open a rigid body's linked bone in Maya's
   Attribute Editor, or jump from either joint endpoint to its rigid body
