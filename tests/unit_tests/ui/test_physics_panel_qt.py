@@ -1462,12 +1462,14 @@ class TestInspectorStyle(_PanelTestBase):
             motion_settings=json.dumps(
                 {
                     "preset": "Welded",
-                    "limits": [
-                        joint.linear_min,
-                        joint.linear_max,
-                        joint.angular_min,
-                        joint.angular_max,
-                    ],
+                    "limits": {
+                        "Custom": [
+                            joint.linear_min,
+                            joint.linear_max,
+                            joint.angular_min,
+                            joint.angular_max,
+                        ]
+                    },
                 }
             ),
         )

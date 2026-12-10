@@ -460,7 +460,7 @@ def joint_freedom(
     )
 
 
-def _to_radians(values: Vec3, unit: str) -> Vec3:
+def angles_to_radians(values: Vec3, unit: str) -> Vec3:
     """A scene-unit angle triple in radians."""
     return (
         angle_to_radians(values[0], unit),
@@ -598,8 +598,8 @@ class JointInfo:
         return joint_freedom(
             self.linear_min,
             self.linear_max,
-            _to_radians(self.angular_min, self.angle_unit),
-            _to_radians(self.angular_max, self.angle_unit),
+            angles_to_radians(self.angular_min, self.angle_unit),
+            angles_to_radians(self.angular_max, self.angle_unit),
             self.linear_stiffness,
             self.angular_stiffness,
         )

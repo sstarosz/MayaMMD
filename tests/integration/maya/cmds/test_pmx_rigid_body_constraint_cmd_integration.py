@@ -793,6 +793,14 @@ def test_joint_gallery_effective_modes():
     return True
 
 
+def _make_joint_scene():
+    """Create a physics scene with two bodies and one joint between them."""
+    group, solver, _ja, _jb = _make_physics_scene()
+    _add_bodies(solver, 2)
+    cmds.pmxRigidBodyConstraint(solver, bodyA=0, bodyB=1)
+    return group, solver, _joint_at(solver, 0)
+
+
 def test_joint_motion_presets():
     """Presets feed the native solver and restore a mixed custom configuration."""
     from mmd.maya.model_context import RangeKind, read_joints
@@ -804,10 +812,7 @@ def test_joint_motion_presets():
         motion_preset,
     )
 
-    group, solver, _ja, _jb = _make_physics_scene()
-    _add_bodies(solver, 2)
-    cmds.pmxRigidBodyConstraint(solver, bodyA=0, bodyB=1)
-    joint = _joint_at(solver, 0)
+    group, solver, joint = _make_joint_scene()
     cmds.setAttr(f"{joint}.jointLinearMin", -2, 1, 0)
     cmds.setAttr(f"{joint}.jointLinearMax", 3, -1, 0)
     set_angle3_radians(f"{joint}.jointAngularMin", (0.25, -0.5, 0.1))
@@ -953,10 +958,7 @@ def test_joint_motion_axes_and_springs():
         edit_joint_motion,
     )
 
-    group, solver, _ja, _jb = _make_physics_scene()
-    _add_bodies(solver, 2)
-    cmds.pmxRigidBodyConstraint(solver, bodyA=0, bodyB=1)
-    joint = _joint_at(solver, 0)
+    group, solver, joint = _make_joint_scene()
     for angular, axis, motion in (
         (False, 0, AxisMotion.FREE),
         (False, 1, AxisMotion.LIMITED),
@@ -1070,10 +1072,7 @@ def test_joint_axis_limits_survive_mode_changes():
         edit_joint_motion,
     )
 
-    _group, solver, _ja, _jb = _make_physics_scene()
-    _add_bodies(solver, 2)
-    cmds.pmxRigidBodyConstraint(solver, bodyA=0, bodyB=1)
-    joint = _joint_at(solver, 0)
+    _group, _solver, joint = _make_joint_scene()
     # Imported limits: linear X limited, linear Y locked away from zero.
     cmds.setAttr(f"{joint}.jointLinearMin", -1, 0.5, 0)
     cmds.setAttr(f"{joint}.jointLinearMax", 7, 0.5, 0)
@@ -1138,10 +1137,7 @@ def test_joint_limits_move_together_when_they_cross():
 
     from mmd.ui.physics_panel import AxisEdit, AxisMotion, edit_joint_motion
 
-    _group, solver, _ja, _jb = _make_physics_scene()
-    _add_bodies(solver, 2)
-    cmds.pmxRigidBodyConstraint(solver, bodyA=0, bodyB=1)
-    joint = _joint_at(solver, 0)
+    _group, _solver, joint = _make_joint_scene()
     original_unit = cmds.currentUnit(query=True, angle=True)
 
     def linear(field, value):
