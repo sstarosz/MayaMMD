@@ -3,7 +3,7 @@
 A scene-wide list of rigid bodies and joints, grouped by model, next to an attribute
 inspector, in the shape Maya's own Shape Editor uses (items on the left,
 details on the right).  The panel renders the
-:class:`~mmd.maya.rigid_body_info.PhysicsInfo` it is handed, reports the row
+:class:`~mmd.maya.model_context.PhysicsInfo` it is handed, reports the row
 the user picked, and asks its owner to edit attributes, refresh or delete.
 The owner also invokes the joint motion command defined here. The widgets
 can render and emit edits offscreen without running Maya commands.
@@ -18,7 +18,7 @@ then collapsible sections of typed attribute controls, labels right-aligned,
 values left-aligned in fields. Every section shares one label column width,
 and reference rows reserve space beside the field for navigation. Every
 row is one entry in a declarative table (``_BODY_SECTIONS`` /
-``_JOINT_SECTIONS``); ``physics_controls`` supplies the shared editors.
+``_JOINT_SECTIONS``); :func:`attribute_control` supplies the shared editors.
 
 ``PhysicsPanel`` is embedded by the tool widget through
 :class:`~mmd.ui.collapsible_section.CollapsibleSection`; this module owns no
@@ -35,54 +35,40 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from mmd.maya.physics_draw_modes import (
+from mmd.maya.model_context import (
+    BODY_DRAW_MODE_LABELS,
+    BULLET_MAX_VALUE,
+    COLLISION_GROUP_COUNT,
     CONNECTED,
     FAILED,
+    JOINT_DRAW_MODE_LABELS,
+    JOINT_MOTION_SETTINGS,
     LOCKED,
     MISSING,
     REFERENCED,
     TARGET_BODIES,
     TARGET_JOINTS,
-    UNREADABLE,
-    DrawModeResult,
-)
-from mmd.maya.rigid_body_info import (
-    BULLET_MAX_VALUE,
-    COLLISION_GROUP_COUNT,
-    JOINT_MOTION_SETTINGS,
     TYPE_JOINT,
+    UNREADABLE,
     AxisRange,
+    DrawModeResult,
     JointInfo,
+    JointStatus,
     PhysicsInfo,
     RangeKind,
     RigidBodyInfo,
     angle_to_radians,
+    angles_to_radians,
     describe_axis,
     has_effective_stiffness,
     refresh_joint_bodies,
 )
 from mmd.ui.collapsible_section import SectionHeader
 from mmd.ui.maya_styles import MAYA_TAB_STYLE
-from mmd.ui.physics_controls import (
-    BODY_DRAW_MODE_LABELS,
-    BODY_SCALARS,
-    BODY_VECTORS,
-    COLLIDER_LABELS,
-    JOINT_DRAW_MODE_LABELS,
-    PHYSICS_MODE_LABELS,
-    _group_icon,
-    _ScrollThroughComboBox,
-    attribute_control,
-    draw_mode_summary,
-    model_draw_mode_control,
-)
-from mmd.ui.physics_controls import (
-    _number as _numeric_field,
-)
 
 log = logging.getLogger(__name__)
 
@@ -139,6 +125,507 @@ _STYLESHEET = f"""
 
 
 # ── Grouping ───────────────────────────────────────────────────────────────
+
+
+# ── Attribute controls ─────────────────────────────────────────────────────
+
+# Keep in sync with kGroupColors in rigid_body_shape_geometry_override.cpp.
+GROUP_COLORS = (
+    (1.00, 0.25, 0.25),
+    (1.00, 0.55, 0.15),
+    (1.00, 0.85, 0.15),
+    (0.45, 1.00, 0.25),
+    (0.70, 0.25, 0.70),
+    (0.20, 0.90, 1.00),
+    (0.30, 0.45, 1.00),
+    (0.65, 0.30, 1.00),
+    (1.00, 0.30, 0.85),
+    (0.90, 0.20, 0.50),
+    (0.60, 0.40, 0.25),
+    (0.55, 0.55, 0.55),
+    (0.30, 0.70, 0.50),
+    (0.90, 0.75, 0.40),
+    (0.40, 0.60, 0.80),
+    (0.80, 0.50, 0.60),
+)
+
+# Enum labels, kept in the order the Maya nodes declare them.  Kept here (and
+# not read from the scene) so the panel's render path needs no ``cmds``.
+GROUP_LABELS = {group: f"Group {group}" for group in range(16)}
+COLLIDER_LABELS = {1: "Box", 2: "Sphere", 3: "Capsule"}
+PHYSICS_MODE_LABELS = {0: "FollowBone", 1: "Physics", 2: "PhysicsBone"}
+
+BODY_SCALARS = {
+    "Mass": ("mass", "bodyMass", 10.0),
+    "Move Attenuation": ("linear_damping", "bodyLinearDamping", 1.0),
+    "Rotation Damping": ("angular_damping", "bodyAngularDamping", 1.0),
+    "Repulsion": ("restitution", "bodyRestitution", 1.0),
+    "Friction": ("friction", "bodyFriction", 1.0),
+}
+BODY_VECTORS = {
+    "Shape Size": ("shape_size", "bodyShapeSize"),
+    "Rest Translate": ("rest_translate", "bodyRestTranslate"),
+    "Rest Rotate": ("rest_rotate", "bodyRestRotate"),
+}
+
+
+def group_color(group: int, body: RigidBodyInfo | None = None) -> QtGui.QColor:
+    """Viewport base colour, including disabled/kinematic adjustments."""
+    rgb = GROUP_COLORS[group if 0 <= group < 16 else 0]
+    if body is not None:
+        if not body.enabled:
+            rgb = (0.45, 0.45, 0.45)
+        elif body.is_kinematic:
+            rgb = (rgb[0] * 0.6, rgb[1] * 0.6, rgb[2] * 0.6)
+    return QtGui.QColor.fromRgbF(*rgb)
+
+
+def _group_icon(group: int, body: RigidBodyInfo | None = None) -> QtGui.QIcon:
+    pixmap = QtGui.QPixmap(14, 14)
+    pixmap.fill(group_color(group, body))
+    return QtGui.QIcon(pixmap)
+
+
+class _ScrollThroughComboBox(QtWidgets.QComboBox):
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        # Qt's default also focuses the field on wheel, even when it is ignored.
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        event.ignore()
+
+
+class _ScrollThroughSlider(QtWidgets.QSlider):
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        event.ignore()
+
+
+class PrecisionSpinBox(QtWidgets.QDoubleSpinBox):
+    """Three display decimals, with round-trip precision while editing."""
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        # Qt's default also focuses the field on wheel, even when it is ignored.
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        event.ignore()
+
+    def textFromValue(self, value: float) -> str:
+        if self.hasFocus():
+            # repr is the shortest decimal that round-trips to this double.
+            return repr(value).replace(".", self.locale().decimalPoint())
+        return self._number_locale().toString(
+            0.0 if abs(value) < 0.0005 else value, "f", 3
+        )
+
+    def valueFromText(self, text: str) -> float:
+        # Qt may interpret the rounded display when focus/steps change. That
+        # display must never replace the underlying, higher-precision value.
+        if text == self.textFromValue(self.value()):
+            return self.value()
+        locale = self._number_locale()
+        value, ok = cast(
+            "tuple[float, bool]", locale.toDouble(self._decimal_text(text, locale))
+        )
+        return value if ok else self.value()
+
+    def validate(
+        self, text: str, position: int
+    ) -> tuple[QtGui.QValidator.State, str, int]:
+        locale = self._number_locale()
+        validator = QtGui.QDoubleValidator(self.minimum(), self.maximum(), 323)
+        validator.setLocale(locale)
+        validator.setNotation(QtGui.QDoubleValidator.Notation.ScientificNotation)
+        state, _, _ = validator.validate(self._decimal_text(text, locale), position)
+        return state, text, position
+
+    def _number_locale(self) -> QtCore.QLocale:
+        # A single comma or dot is always a decimal separator in these fields.
+        locale = self.locale()
+        locale.setNumberOptions(
+            locale.numberOptions()
+            | QtCore.QLocale.NumberOption.OmitGroupSeparator
+            | QtCore.QLocale.NumberOption.RejectGroupSeparator
+        )
+        return locale
+
+    @staticmethod
+    def _decimal_text(text: str, locale: QtCore.QLocale) -> str:
+        decimal = locale.decimalPoint()
+        return text.replace(".", decimal).replace(",", decimal)
+
+    def focusInEvent(self, event: QtGui.QFocusEvent) -> None:
+        self.lineEdit().setText(
+            repr(self.value()).replace(".", self.locale().decimalPoint())
+        )
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event: QtGui.QFocusEvent) -> None:
+        # Interpret edited text before replacing it with the rounded display.
+        super().focusOutEvent(event)
+        self.lineEdit().setText(self.textFromValue(self.value()))
+
+
+def _numeric_field(
+    value: float, parent: QtWidgets.QWidget, *, compact: bool = False
+) -> QtWidgets.QDoubleSpinBox:
+    field = PrecisionSpinBox(parent)
+    field.setRange(-1e100, 1e100)
+    # Keep the full double range, including tiny values. Display precision is
+    # independent: reducing setDecimals would round the stored value itself.
+    field.setDecimals(323)
+    field.setSingleStep(0.01)
+    field.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+    field.setKeyboardTracking(False)
+    field.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft)
+    field.setValue(value)
+    field.setMinimumWidth(0)
+    if compact:
+        field.setMaximumWidth(field.fontMetrics().horizontalAdvance("-1234.000") + 16)
+    field.setSizePolicy(
+        QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed
+    )
+    return field
+
+
+class ScalarControl(QtWidgets.QWidget):
+    """Numeric entry and slider; a drag commits once, on release."""
+
+    def __init__(
+        self,
+        value: float,
+        maximum: float,
+        commit: Callable,
+        parent: QtWidgets.QWidget,
+        *,
+        minimum: float | None = None,
+    ) -> None:
+        super().__init__(parent)
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self.field = _numeric_field(value, self)
+        if minimum is not None:
+            # Keep legacy values visible without changing the scene on display.
+            self.field.setMinimum(min(minimum, value))
+        self.slider = _ScrollThroughSlider(QtCore.Qt.Orientation.Horizontal, self)
+        self.slider.setRange(0, 1000)
+        self._low = min(0.0, value) if minimum is None else minimum
+        self._high = max(maximum, value) if minimum is None else maximum
+        self._sync_slider()
+        layout.addWidget(self.field, 1)
+        layout.addWidget(self.slider, 2)
+        last_committed = self.field.value()
+
+        def changed(value: float) -> None:
+            nonlocal last_committed
+            if minimum is not None and value < minimum:
+                self.field.setValue(last_committed)
+                self._sync_slider()
+                return
+            if value != last_committed:
+                last_committed = value
+                if minimum is not None:
+                    self.field.setMinimum(minimum)
+                commit(value)
+
+        def entered() -> None:
+            if minimum is None:
+                self._low = min(self._low, self.field.value())
+                self._high = max(self._high, self.field.value())
+            self._sync_slider()
+            changed(self.field.value())
+
+        def slid(position: int) -> None:
+            self.field.setValue(self._low + position / 1000 * (self._high - self._low))
+            if not self.slider.isSliderDown():
+                changed(self.field.value())
+
+        self.field.editingFinished.connect(entered)
+        self.slider.valueChanged.connect(slid)
+        self.slider.sliderReleased.connect(lambda: changed(self.field.value()))
+
+    def _sync_slider(self) -> None:
+        with QtCore.QSignalBlocker(self.slider):
+            self.slider.setValue(
+                round(
+                    (self.field.value() - self._low) / (self._high - self._low) * 1000
+                )
+            )
+
+
+class CollisionMaskControl(QtWidgets.QWidget):
+    """Checked means this body collides with the numbered group."""
+
+    def __init__(
+        self, body: RigidBodyInfo, commit: Callable, parent: QtWidgets.QWidget
+    ) -> None:
+        super().__init__(parent)
+        layout = QtWidgets.QGridLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self.checkboxes = []
+        for group in range(16):
+            check = QtWidgets.QCheckBox(str(group), self)
+            check.setIcon(_group_icon(group))
+            check.setChecked(
+                group < len(body.collision_mask) and body.collision_mask[group]
+            )
+            check.setToolTip(f"Collide with group {group} when checked")
+            check.toggled.connect(
+                lambda checked, group=group: commit(f"bodyMaskGroup{group}", checked)
+            )
+            layout.addWidget(check, group // 4, group % 4)
+            self.checkboxes.append(check)
+
+
+def attribute_control(
+    source: RigidBodyInfo | JointInfo,
+    section: str,
+    name: str,
+    parent: QtWidgets.QWidget,
+    commit: Callable,
+) -> QtWidgets.QWidget | None:
+    """Build an editor for stored attributes; derived information has no editor."""
+    if name in ("Local Name", "Universal Name"):
+        return _name_control(source, name, parent, commit)
+    if isinstance(source, RigidBodyInfo):
+        return _body_control(source, section, name, parent, commit)
+    return _joint_control(source, name, parent, commit)
+
+
+def _name_control(
+    source: RigidBodyInfo | JointInfo,
+    name: str,
+    parent: QtWidgets.QWidget,
+    commit: Callable,
+) -> QtWidgets.QWidget:
+    """An editable name field; the plug name depends on the node kind."""
+    prefix = "body" if isinstance(source, RigidBodyInfo) else "joint"
+    attr = prefix + ("NameLocal" if name == "Local Name" else "NameUniversal")
+    text = source.name_local if name == "Local Name" else source.name_universal
+    field = QtWidgets.QLineEdit(text, parent)
+    field.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft)
+    field.editingFinished.connect(lambda: commit(attr, field.text()))
+    return field
+
+
+def _body_control(
+    body: RigidBodyInfo,
+    section: str,
+    name: str,
+    parent: QtWidgets.QWidget,
+    commit: Callable,
+) -> QtWidgets.QWidget | None:
+    if name == "Mode":
+        return _readonly_enum(
+            body.physics_mode,
+            PHYSICS_MODE_LABELS,
+            parent,
+            "Physics mode determines bone and solver connections at import. "
+            "Read-only: change the mode in the PMX file and re-import the model.",
+        )
+    if name == "Enabled":
+        check = QtWidgets.QCheckBox(parent)
+        check.setChecked(body.enabled)
+        check.toggled.connect(lambda checked: commit("bodyEnabled", checked))
+        return check
+    if section == "Collision Mask":
+        return CollisionMaskControl(body, commit, parent)
+    if name in BODY_SCALARS:
+        member, attr, maximum = BODY_SCALARS[name]
+        control = ScalarControl(
+            getattr(body, member),
+            maximum,
+            lambda value: commit(attr, value),
+            parent,
+            minimum=0.0 if attr == "bodyRestitution" else None,
+        )
+        if attr == "bodyRestitution":
+            control.setToolTip(
+                "Bounciness: 0 means no bounce; 1 means full restitution. "
+                "The slider covers 0–1; higher values can be entered numerically. "
+                "Negative edits are not allowed; existing values are shown unchanged."
+            )
+        return control
+    if name in BODY_VECTORS:
+        return _vector_control(body, BODY_VECTORS[name], name, parent, commit)
+    enums = {
+        "Collision Group": ("bodyGroupId", body.group, GROUP_LABELS),
+        "Collider": ("bodyColliderType", body.collider_type, COLLIDER_LABELS),
+        "Draw Mode": ("drawMode", body.draw_mode, BODY_DRAW_MODE_LABELS),
+    }
+    if name in enums:
+        attr, value, choices = enums[name]
+        return _enum_control(value, attr, choices, parent, commit, body)
+    return None
+
+
+def _joint_control(
+    joint: JointInfo,
+    name: str,
+    parent: QtWidgets.QWidget,
+    commit: Callable,
+) -> QtWidgets.QWidget | None:
+    if name == "Status":
+        return _readonly_enum(
+            joint.status.value,
+            {status.value: status.value for status in JointStatus},
+            parent,
+            "Read-only: status is derived from the connected bodies, "
+            "their enabled states, and their physics modes.",
+        )
+    if name == "Draw Mode":
+        return _enum_control(
+            joint.draw_mode, "drawMode", JOINT_DRAW_MODE_LABELS, parent, commit
+        )
+    return None
+
+
+def _vector_control(
+    source: RigidBodyInfo,
+    mapping: tuple[str, str],
+    name: str,
+    parent: QtWidgets.QWidget,
+    commit: Callable,
+) -> QtWidgets.QWidget:
+    """Three numeric fields that commit together when editing finishes."""
+    member, attr = mapping
+    widget = QtWidgets.QWidget(parent)
+    layout = QtWidgets.QHBoxLayout(widget)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(4)
+    fields = [_numeric_field(value, widget) for value in getattr(source, member)]
+    last_committed = tuple(field.value() for field in fields)
+
+    def entered() -> None:
+        nonlocal last_committed
+        values = tuple(field.value() for field in fields)
+        if values != last_committed:
+            last_committed = values
+            commit(attr, values)
+
+    for axis, field in zip("XYZ", fields, strict=True):
+        field.setToolTip(f"{name} {axis}")
+        layout.addWidget(field)
+        field.editingFinished.connect(entered)
+    return widget
+
+
+def _readonly_enum(
+    value: int | str,
+    choices: dict,
+    parent: QtWidgets.QWidget,
+    explanation: str,
+) -> QtWidgets.QComboBox:
+    combo = _ScrollThroughComboBox(parent)
+    for key, label in choices.items():
+        combo.addItem(label, key)
+    if value not in choices:
+        combo.addItem(f"Unknown ({value})", value)
+    combo.setCurrentIndex(combo.findData(value))
+    combo.setEnabled(False)
+    combo.setProperty("readOnlyEnum", True)
+    combo.setMinimumWidth(0)
+    combo.setSizePolicy(
+        QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed
+    )
+    combo.setToolTip(explanation + "\nStates: " + ", ".join(choices.values()))
+    return combo
+
+
+def _enum_control(
+    value: int,
+    attr: str,
+    choices: dict[int, str],
+    parent: QtWidgets.QWidget,
+    commit: Callable,
+    body: RigidBodyInfo | None = None,
+) -> QtWidgets.QWidget:
+    combo = _ScrollThroughComboBox(parent)
+    combo.setMinimumWidth(0)
+    combo.setSizePolicy(
+        QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed
+    )
+    for index, label in choices.items():
+        if body is not None and attr == "bodyGroupId":
+            combo.addItem(_group_icon(index, body), label, index)
+        else:
+            combo.addItem(label, index)
+    if value not in choices:
+        combo.addItem(f"Unknown ({value})", value)
+    combo.setCurrentIndex(combo.findData(value))
+    combo.activated.connect(lambda _index: commit(attr, combo.currentData()))
+    return combo
+
+
+def draw_mode_summary(
+    values: Sequence[int], labels: Mapping[int, str], *, empty: str
+) -> str:
+    """One caption for a model-wide draw-mode value set.
+
+    A uniform value is shown as its label, differing values as
+    ``Mixed — Off 1 · Wire 2`` with the per-mode counts, and an empty set as
+    ``empty`` — the panel never claims one mode the model does not have.
+    """
+    if not values:
+        return empty
+    counts = Counter(values)
+    if len(counts) == 1:
+        value = values[0]
+        return labels.get(value, f"Unknown ({value})")
+    return "Mixed — " + " · ".join(
+        f"{labels.get(value, f'Unknown ({value})')} {count}"
+        for value, count in sorted(counts.items())
+    )
+
+
+def model_draw_mode_control(
+    parent: QtWidgets.QWidget,
+    *,
+    summary: str,
+    labels: Mapping[int, str],
+    enabled: bool,
+    commit: Callable[[int], None],
+) -> QtWidgets.QComboBox:
+    """Display the aggregate value and offer only valid modes for this node type."""
+    combo = _ScrollThroughComboBox(parent)
+    combo.setMinimumWidth(0)
+    combo.setSizePolicy(
+        QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed
+    )
+    if not enabled:
+        combo.addItem(summary)
+        combo.setEnabled(False)
+        return combo
+
+    if summary not in labels.values():
+        combo.addItem(summary)
+        model = cast(QtGui.QStandardItemModel, combo.model())
+        caption = model.item(0)
+        if caption is not None:
+            caption.setEnabled(False)
+
+    for value, label in labels.items():
+        combo.addItem(label, value)
+    combo.setCurrentIndex(combo.findText(summary))
+    combo.setToolTip(
+        f"{summary}\nApplies to every row of this type in the model, including filtered rows. "
+        "Skips referenced nodes, locked nodes and locked or connected attributes."
+    )
+
+    def activated(index: int) -> None:
+        data = combo.itemData(index)
+        if isinstance(data, int):
+            commit(data)
+
+    combo.activated.connect(activated)
+    return combo
+
+
+# ── Panel ──────────────────────────────────────────────────────────────────
 
 
 class Grouping(Enum):
@@ -626,13 +1113,16 @@ class AxisMotion(Enum):
         return self.kind.value.capitalize() + (" + spring" if self.spring else "")
 
 
+_NumberField = Literal["lower", "upper", "stiffness"]
+
+
 @dataclass(frozen=True)
 class AxisEdit:
     """One edit to a linear or angular axis."""
 
     angular: bool
     axis: int
-    field: Literal["motion", "lower", "upper", "stiffness"]
+    field: Literal["motion"] | _NumberField
     value: AxisMotion | float
     angle_unit: str
 
@@ -648,54 +1138,42 @@ def _settings(text: str) -> dict:
     return settings if isinstance(settings, dict) else {}
 
 
-def _preset_history(settings: dict) -> dict:
-    limits = settings.get("limits")
-    if isinstance(limits, dict):
-        return limits
-    # Earlier versions saved only the Custom limits.
-    return {MotionPreset.CUSTOM.value: limits} if isinstance(limits, list) else {}
+def _section(settings: dict, name: str) -> dict:
+    """One part of the saved settings, or an empty one if it is unusable."""
+    section = settings.get(name)
+    return section if isinstance(section, dict) else {}
 
 
-def _saved_limits(history: dict, preset: MotionPreset) -> list[list[float]]:
-    limits = history.get(preset.value)
+def _are_numbers(values: Any, count: int) -> bool:
+    return (
+        isinstance(values, list)
+        and len(values) == count
+        and all(
+            type(value) in (float, int) and math.isfinite(value) for value in values
+        )
+    )
+
+
+def _saved_limits(settings: dict, preset: MotionPreset) -> list[list[float]]:
+    limits = _section(settings, "limits").get(preset.value)
     if (
         isinstance(limits, list)
         and len(limits) == len(_LIMITS)
-        and all(
-            isinstance(values, list)
-            and len(values) == 3
-            and all(
-                type(value) in (float, int) and math.isfinite(value) for value in values
-            )
-            for values in limits
-        )
+        and all(_are_numbers(values, 3) for values in limits)
     ):
         return limits
     return []
 
 
-def _radians_to_scene(value: float, unit: str) -> float:
-    return value if unit.lower().startswith("rad") else math.degrees(value)
-
-
-def _preset_limits(preset: MotionPreset) -> tuple[float, float, float, float]:
-    # Reversed bounds mean Free. Keep angular endpoints inside Bullet's
-    # normalization interval, in radians.
-    linear = 1.0 if preset is MotionPreset.TRANSLATION else 0.0
-    angular = 1.0 if preset is MotionPreset.ROTATION else 0.0
-    return linear, -linear, angular, -angular
-
-
-def _canonical_limits(joint: JointInfo) -> list[list[float]]:
-    return [
-        [
-            angle_to_radians(value, joint.angle_unit)
-            if member.startswith("angular")
-            else value
-            for value in getattr(joint, member)
-        ]
-        for member in _LIMITS
-    ]
+def _default_range(kind: RangeKind, *, angular: bool) -> tuple[float, float]:
+    """Bounds for a mode without saved ones. Angles are in radians."""
+    if kind is RangeKind.FIXED:
+        return 0.0, 0.0
+    if kind is RangeKind.FREE:
+        # Reversed bounds mean Free. One radian survives Bullet's angle wrapping.
+        return 1.0, -1.0
+    endpoint = math.pi / 6 if angular else 1.0
+    return -endpoint, endpoint
 
 
 def motion_preset(joint: JointInfo) -> MotionPreset:
@@ -706,7 +1184,7 @@ def motion_preset(joint: JointInfo) -> MotionPreset:
     except ValueError:
         return MotionPreset.CUSTOM
     if preset is MotionPreset.CUSTOM or not _saved_limits(
-        _preset_history(settings), MotionPreset.CUSTOM
+        settings, MotionPreset.CUSTOM
     ):
         return MotionPreset.CUSTOM
     freedom = joint.freedom
@@ -731,57 +1209,16 @@ def _edit_preset(
     current = motion_preset(joint)
     if current is preset:
         return
-    history = _preset_history(settings)
-    history[current.value] = _canonical_limits(joint)
-    settings["limits"] = history
-    settings["preset"] = preset.value
-    bounds = _saved_limits(history, preset) or [
-        [value] * 3 for value in _preset_limits(preset)
-    ]
-    for member, values in zip(_LIMITS, bounds, strict=True):
-        vectors[member] = (
-            [_radians_to_scene(value, joint.angle_unit) for value in values]
-            if member.startswith("angular")
-            else values
-        )
-
-
-def _switch_range(
-    settings: dict,
-    key: str,
-    bounds: tuple[float, float],
-    kinds: tuple[RangeKind, RangeKind],
-    *,
-    angular: bool,
-) -> tuple[float, float]:
-    """Save an axis's bounds under its old mode and return those of its new mode.
-
-    Angular bounds are in radians. The default applies when the axis has no
-    usable saved bounds for the new mode.
-    """
-    old, new = kinds
-    ranges = settings.get("ranges")
-    if not isinstance(ranges, dict):
-        ranges = {}
-    if all(math.isfinite(value) for value in bounds):
-        ranges[f"{key} {old.value}"] = list(bounds)
-        settings["ranges"] = ranges
-
-    saved = ranges.get(f"{key} {new.value}")
-    if (
-        isinstance(saved, list)
-        and len(saved) == 2
-        and all(type(value) in (float, int) for value in saved)
-        and all(abs(value) <= BULLET_MAX_VALUE for value in saved)
-        and describe_axis(saved[0], saved[1], 0.0, angular).kind is new
-    ):
-        return saved[0], saved[1]
-    if new is RangeKind.FIXED:
-        return 0.0, 0.0
-    if new is RangeKind.FREE:
-        return 1.0, -1.0
-    endpoint = math.pi / 6 if angular else 1.0
-    return -endpoint, endpoint
+    limits = _section(settings, "limits")
+    limits[current.value] = [vectors[member] for member in _LIMITS]
+    settings.update(limits=limits, preset=preset.value)
+    bounds = _saved_limits(settings, preset)
+    if not bounds:
+        for angular in (False, True):
+            opens = preset.allows_axis(angular=angular)
+            kind = RangeKind.FREE if opens else RangeKind.FIXED
+            bounds += [[value] * 3 for value in _default_range(kind, angular=angular)]
+    vectors.update(zip(_LIMITS, bounds, strict=True))
 
 
 def _move_limit(
@@ -796,97 +1233,50 @@ def _move_limit(
 def _edit_axis(
     joint: JointInfo, edit: AxisEdit, settings: dict, vectors: dict[str, list[float]]
 ) -> None:
-    if edit.axis not in range(3):
-        raise ValueError("Invalid joint axis.")
-    axis = edit.axis
-    group = "angular" if edit.angular else "linear"
+    axis, angular, value = edit.axis, edit.angular, edit.value
+    group = "angular" if angular else "linear"
     lower = vectors[f"{group}_min"]
     upper = vectors[f"{group}_max"]
     stiffness = vectors[f"{group}_stiffness"]
-    summary = getattr(joint.freedom, group)[axis]
+    summary: AxisRange = getattr(joint.freedom, group)[axis]
     kind = summary.kind
-    unit = joint.angle_unit
 
-    if edit.field == "motion":
-        if not isinstance(edit.value, AxisMotion):
-            raise ValueError("Invalid joint axis motion.")
-        motion = edit.value
-        key = group + "XYZ"[axis]
-        if motion.value == (kind, summary.spring):
+    if isinstance(value, AxisMotion):
+        if value.value == (kind, summary.spring):
             return
-        if motion.kind is not kind:
+        key = group + "XYZ"[axis]
+        if value.kind is not kind:
             preset = motion_preset(joint)
-            if not preset.allows_axis(angular=edit.angular) or (
-                preset is not MotionPreset.CUSTOM and motion.kind is RangeKind.FIXED
+            if not preset.allows_axis(angular=angular) or (
+                preset is not MotionPreset.CUSTOM and value.kind is RangeKind.FIXED
             ):
                 raise ValueError("Switch to Custom to change which axes can move.")
-            low, high = lower[axis], upper[axis]
-            if edit.angular:
-                low, high = angle_to_radians(low, unit), angle_to_radians(high, unit)
-            low, high = _switch_range(
-                settings,
-                f"{preset.value} {key}",
-                (low, high),
-                (kind, motion.kind),
-                angular=edit.angular,
-            )
-            if edit.angular:
-                low, high = _radians_to_scene(low, unit), _radians_to_scene(high, unit)
-            lower[axis], upper[axis] = low, high
+            # Save the bounds of the old mode and restore those of the new one.
+            ranges = _section(settings, "ranges")
+            bounds = [lower[axis], upper[axis]]
+            if _are_numbers(bounds, 2):
+                ranges[f"{preset.value} {key} {kind.value}"] = bounds
+                settings["ranges"] = ranges
+            saved = ranges.get(f"{preset.value} {key} {value.kind.value}")
+            if (
+                not _are_numbers(saved, 2)
+                or describe_axis(*saved, 0.0, angular).kind is not value.kind
+            ):
+                saved = _default_range(value.kind, angular=angular)
+            lower[axis], upper[axis] = saved
 
-        saved = settings.get("springs")
-        if not isinstance(saved, dict):
-            saved = {}
-        if motion.spring and not has_effective_stiffness(stiffness[axis]):
-            previous = saved.get(key, 1.0)
-            stiffness[axis] = (
-                previous
-                if type(previous) in (float, int) and has_effective_stiffness(previous)
-                else 1.0
-            )
-        elif not motion.spring and stiffness[axis] != 0.0:
-            saved[key] = stiffness[axis]
-            settings["springs"] = saved
+        springs = _section(settings, "springs")
+        if value.spring and not has_effective_stiffness(stiffness[axis]):
+            previous = springs.get(key)
+            usable = _are_numbers([previous], 1) and has_effective_stiffness(previous)
+            stiffness[axis] = previous if usable else 1.0
+        elif not value.spring and stiffness[axis] != 0.0:
+            springs[key] = stiffness[axis]
+            settings["springs"] = springs
             stiffness[axis] = 0.0
-        return
-
-    if edit.field in ("lower", "upper"):
-        if not motion_preset(joint).allows_axis(angular=edit.angular):
-            raise ValueError("The selected preset locks this axis.")
-        if edit.angular and edit.angle_unit != unit:
-            raise ValueError(
-                "The scene angle unit changed. Re-enter the angle in the current unit."
-            )
-        if not isinstance(edit.value, (float, int)):
-            raise ValueError("Enter a numeric joint limit.")
-        if kind is not RangeKind.LIMITED:
-            raise ValueError("Set the axis to Limited to edit its limits.")
-        low, high = _move_limit(
-            lower[axis],
-            upper[axis],
-            float(edit.value),
-            edits_lower=edit.field == "lower",
-        )
-        lower[axis], upper[axis] = low, high
-        if edit.angular:
-            low, high = angle_to_radians(low, unit), angle_to_radians(high, unit)
-        if not (abs(low) <= BULLET_MAX_VALUE and abs(high) <= BULLET_MAX_VALUE):
-            raise ValueError("The limit exceeds the solver's numeric range.")
-        if describe_axis(low, high, 0.0, edit.angular).kind is not RangeKind.LIMITED:
-            raise ValueError(
-                "The minimum must stay below the maximum after angles wrap to "
-                "±180°. To move the range, change the other limit first."
-                if edit.angular
-                else "The minimum must stay below the maximum."
-            )
-        return
-
-    if kind is RangeKind.FIXED:
-        raise ValueError("Unlock the axis to edit its spring.")
-    if edit.field == "stiffness":
-        if not isinstance(edit.value, (float, int)):
-            raise ValueError("Enter a numeric spring stiffness.")
-        value = float(edit.value)
+    elif edit.field == "stiffness":
+        if not summary.spring:
+            raise ValueError("Turn the spring on to edit its stiffness.")
         # A negative spring pushes away from rest. Imported ones are kept, but
         # the panel does not create them.
         if value <= 0.0:
@@ -894,13 +1284,27 @@ def _edit_axis(
                 "Enter a stiffness above zero. To turn the spring off, use the "
                 "axis's dropdown in the Freedom section."
             )
-        if not summary.spring or not has_effective_stiffness(value):
+        if not has_effective_stiffness(value):
             raise ValueError(
                 "Enter a stiffness that is finite and nonzero at Bullet's precision."
             )
         stiffness[axis] = value
     else:
-        raise ValueError("Invalid joint axis edit.")
+        if kind is not RangeKind.LIMITED:
+            raise ValueError("Set the axis to Limited to edit its limits.")
+        low, high = _move_limit(
+            lower[axis], upper[axis], value, edits_lower=edit.field == "lower"
+        )
+        if not (abs(low) <= BULLET_MAX_VALUE and abs(high) <= BULLET_MAX_VALUE):
+            raise ValueError("The limit exceeds the solver's numeric range.")
+        if describe_axis(low, high, 0.0, angular).kind is not RangeKind.LIMITED:
+            raise ValueError(
+                "The minimum must stay below the maximum after angles wrap to "
+                "±180°. To move the range, change the other limit first."
+                if angular
+                else "The minimum must stay below the maximum."
+            )
+        lower[axis], upper[axis] = low, high
 
 
 def edit_joint_motion(node: str, edit: MotionPreset | AxisEdit) -> JointInfo:
@@ -923,33 +1327,51 @@ def edit_joint_motion(node: str, edit: MotionPreset | AxisEdit) -> JointInfo:
             },
         )
 
-    joint = read()
+    scene = read()
+    unit = scene.angle_unit
+    # Edit in radians, as the solver and the saved settings do.
+    joint = replace(
+        scene,
+        angle_unit="rad",
+        angular_min=angles_to_radians(scene.angular_min, unit),
+        angular_max=angles_to_radians(scene.angular_max, unit),
+    )
     settings = _settings(joint.motion_settings)
-    old_settings = json.dumps(settings)
     vectors = {member: list(getattr(joint, member)) for member in _MOTION_ATTRIBUTES}
     if isinstance(edit, MotionPreset):
         _edit_preset(joint, edit, settings, vectors)
     else:
+        if (
+            edit.angular
+            and edit.field != "stiffness"
+            and not isinstance(edit.value, AxisMotion)
+        ):
+            if edit.angle_unit != unit:
+                raise ValueError(
+                    "The scene angle unit changed. Re-enter the angle in the "
+                    "current unit."
+                )
+            edit = replace(edit, value=angle_to_radians(edit.value, unit))
         _edit_axis(joint, edit, settings, vectors)
-    new_settings = json.dumps(settings, allow_nan=False)
-    write_settings = old_settings != new_settings
+
     writes = {}
     for member, attr in _MOTION_ATTRIBUTES.items():
-        old = getattr(joint, member)
-        values = vectors[member]
-        if tuple(values) == old:
+        old, new = getattr(joint, member), vectors[member]
+        if list(old) == new:
             continue
+        in_degrees = member in _LIMITS[2:] and unit == "deg"
         children = cmds.attributeQuery(attr, node=node, listChildren=True)
-        for child, value, previous in zip(children, values, old, strict=True):
+        for child, value, previous in zip(children, new, old, strict=True):
             if value != previous:
-                writes[f"{node}.{child}"] = value
-    if write_settings and has_settings:
-        writable = (*writes, settings_plug)
-    else:
-        writable = tuple(writes)
+                writes[f"{node}.{child}"] = math.degrees(value) if in_degrees else value
+    new_settings = json.dumps(settings, allow_nan=False)
+    write_settings = settings != _settings(joint.motion_settings)
     if not writes and not write_settings:
-        return joint
+        return scene
 
+    writable = (
+        [*writes, settings_plug] if write_settings and has_settings else [*writes]
+    )
     if cmds.lockNode(node, query=True, lock=True)[0]:
         raise RuntimeError(f"Node is locked: {node}")
     for plug in writable:
@@ -983,6 +1405,14 @@ def edit_joint_motion(node: str, edit: MotionPreset | AxisEdit) -> JointInfo:
             cmds.undo()
         raise
     return read()
+
+
+_NUMBER_FIELDS: dict[_NumberField, tuple[str, str]] = {
+    "lower": ("min", "minimum"),
+    "upper": ("max", "maximum"),
+    "stiffness": ("stiffness", "stiffness"),
+}
+"""Attribute suffix and accessible name of each numeric editor."""
 
 
 class _JointMotionEditors:
@@ -1081,64 +1511,36 @@ class _JointMotionEditors:
         layout.addStretch()
         return row
 
-    def limits(
-        self, parent: QtWidgets.QWidget, *, angular: bool, upper: bool
+    def numbers(
+        self, parent: QtWidgets.QWidget, *, angular: bool, field: _NumberField
     ) -> QtWidgets.QWidget:
         row, layout = self._row(parent)
         group = "angular" if angular else "linear"
-        bound: Literal["lower", "upper"] = "upper" if upper else "lower"
-        suffix = "max" if upper else "min"
+        suffix, label = _NUMBER_FIELDS[field]
+        is_spring = field == "stiffness"
         for axis, letter in enumerate("XYZ"):
-            field = _numeric_field(0.0, row, compact=True)
-            field.setAccessibleName(
-                f"{group.capitalize()} {letter} {'maximum' if upper else 'minimum'}"
-            )
-            field.editingFinished.connect(
-                partial(self._edit_number, field, angular, axis, bound)
+            control = _numeric_field(0.0, row, compact=True)
+            control.setAccessibleName(f"{group.capitalize()} {letter} {label}")
+            control.editingFinished.connect(
+                partial(self._edit_number, control, angular, axis, field)
             )
 
-            def refresh(axis=axis, field=field) -> None:
-                field.setValue(getattr(self._joint, f"{group}_{suffix}")[axis])
-                field.setToolTip(
-                    f"{field.accessibleName()} ({self._joint.angle_unit})"
-                    if angular
-                    else field.accessibleName()
-                )
+            def refresh(axis=axis, control=control) -> None:
                 summary = getattr(self._freedom, group)[axis]
-                field.setEnabled(
-                    summary.kind is RangeKind.LIMITED
-                    and self._preset.allows_axis(angular=angular)
+                enabled = (
+                    summary.spring if is_spring else summary.kind is RangeKind.LIMITED
                 )
+                value = getattr(self._joint, f"{group}_{suffix}")[axis]
+                # A locked axis keeps its stiffness, but the spring has no effect.
+                control.setValue(value if enabled or not is_spring else 0.0)
+                unit = (
+                    f" ({self._joint.angle_unit})" if angular and not is_spring else ""
+                )
+                control.setToolTip(control.accessibleName() + unit)
+                control.setEnabled(enabled)
 
             self._refreshers.append(refresh)
-            layout.addWidget(field, 1)
-        layout.addStretch()
-        return row
-
-    def stiffness(
-        self, parent: QtWidgets.QWidget, *, angular: bool
-    ) -> QtWidgets.QWidget:
-        row, layout = self._row(parent)
-        group = "angular" if angular else "linear"
-        for axis, letter in enumerate("XYZ"):
-            stiffness = _numeric_field(0.0, row, compact=True)
-            stiffness.setAccessibleName(f"{group.capitalize()} {letter} stiffness")
-            stiffness.setToolTip(stiffness.accessibleName())
-            stiffness.editingFinished.connect(
-                partial(self._edit_number, stiffness, angular, axis, "stiffness")
-            )
-
-            def refresh(axis=axis, stiffness=stiffness) -> None:
-                summary = getattr(self._freedom, group)[axis]
-                stiffness.setValue(
-                    getattr(self._joint, f"{group}_stiffness")[axis]
-                    if summary.spring
-                    else 0.0
-                )
-                stiffness.setEnabled(summary.spring)
-
-            self._refreshers.append(refresh)
-            layout.addWidget(stiffness, 1)
+            layout.addWidget(control, 1)
         layout.addStretch()
         return row
 
@@ -1156,7 +1558,7 @@ class _JointMotionEditors:
         self,
         angular: bool,
         axis: int,
-        field: Literal["motion", "lower", "upper", "stiffness"],
+        field: Literal["motion"] | _NumberField,
         value: AxisMotion | float,
     ) -> None:
         self._commit(AxisEdit(angular, axis, field, value, self._joint.angle_unit))
@@ -1166,12 +1568,12 @@ class _JointMotionEditors:
         control: QtWidgets.QDoubleSpinBox,
         angular: bool,
         axis: int,
-        field: Literal["lower", "upper", "stiffness"],
+        field: _NumberField,
     ) -> None:
         if not control.isEnabled():
             return
         group = "angular" if angular else "linear"
-        suffix = {"lower": "min", "upper": "max", "stiffness": "stiffness"}[field]
+        suffix, _ = _NUMBER_FIELDS[field]
         if control.value() != getattr(self._joint, f"{group}_{suffix}")[axis]:
             self._edit(angular, axis, field, control.value())
 
@@ -1430,6 +1832,15 @@ class PhysicsInspector(QtWidgets.QWidget):
         motion = _JointMotionEditors(
             joint, lambda edit: self.jointMotionEdited.emit(joint.node, edit)
         )
+        factories: dict[tuple[str, str], Callable] = {
+            ("Freedom", "Motion"): motion.preset
+        }
+        for group, angular in (("Linear", False), ("Angular", True)):
+            numbers = partial(motion.numbers, angular=angular)
+            factories["Freedom", group] = partial(motion.axes, angular=angular)
+            factories["Limits", f"{group} Min"] = partial(numbers, field="lower")
+            factories["Limits", f"{group} Max"] = partial(numbers, field="upper")
+            factories["Stiffness", group] = partial(numbers, field="stiffness")
         self._render(
             joint.node or joint.name,
             [
@@ -1437,25 +1848,7 @@ class PhysicsInspector(QtWidgets.QWidget):
                 for title, rows in _JOINT_SECTIONS
             ],
             joint,
-            factories={
-                ("Freedom", "Motion"): motion.preset,
-                ("Freedom", "Linear"): partial(motion.axes, angular=False),
-                ("Freedom", "Angular"): partial(motion.axes, angular=True),
-                ("Limits", "Linear Min"): partial(
-                    motion.limits, angular=False, upper=False
-                ),
-                ("Limits", "Linear Max"): partial(
-                    motion.limits, angular=False, upper=True
-                ),
-                ("Limits", "Angular Min"): partial(
-                    motion.limits, angular=True, upper=False
-                ),
-                ("Limits", "Angular Max"): partial(
-                    motion.limits, angular=True, upper=True
-                ),
-                ("Stiffness", "Linear"): partial(motion.stiffness, angular=False),
-                ("Stiffness", "Angular"): partial(motion.stiffness, angular=True),
-            },
+            factories=factories,
             navigation={
                 "Body A": self._reference_button(
                     joint.node,

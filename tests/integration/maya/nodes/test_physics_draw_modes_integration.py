@@ -2,7 +2,7 @@
 test_physics_draw_modes_integration.py
 
 Integration tests for the model-wide ``drawMode`` batch writer
-(``mmd.maya.physics_draw_modes``) inside Maya.
+(``mmd.maya.model_context``) inside Maya.
 
 The tests build hand-made PMX-shaped models — a ``pmxRigidBodyNode`` solver with
 solver-wired ``pmxRigidBodyShape`` bodies and ``pmxRigidBodyJoint`` joints — so
@@ -23,14 +23,14 @@ from tempfile import TemporaryDirectory
 
 from maya import cmds
 
-from mmd.maya.physics_draw_modes import (
+from mmd.maya.model_context import (
     LOCKED,
     REFERENCED,
     TARGET_BODIES,
     TARGET_JOINTS,
     apply_draw_mode,
+    read_physics,
 )
-from mmd.maya.rigid_body_info import read_physics
 from tests.integration.test_helpers import (
     assert_eq,
     setup_test_environment,

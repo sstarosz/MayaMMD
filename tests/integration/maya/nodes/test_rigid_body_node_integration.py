@@ -1562,7 +1562,7 @@ def test_body_deletion_preserves_output_slots_and_undo():
 
 
 def test_physics_reader_resolves_duplicate_shape_names():
-    from mmd.maya.rigid_body_info import JointStatus, read_physics
+    from mmd.maya.model_context import JointStatus, read_physics
 
     setup_test_environment()
     root = cmds.createNode("transform", name="duplicatePhysics")

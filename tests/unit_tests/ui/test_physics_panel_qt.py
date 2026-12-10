@@ -33,8 +33,8 @@ from shiboken6 import isValid
 # class identities stable for this process.
 os.environ["MAYAMMD_DEV"] = "0"
 
-from mmd.maya import physics_draw_modes as pdm
-from mmd.maya.rigid_body_info import (
+from mmd.maya import model_context as pdm
+from mmd.maya.model_context import (
     JointInfo,
     JointStatus,
     PhysicsInfo,
@@ -43,11 +43,9 @@ from mmd.maya.rigid_body_info import (
 from mmd.ui import physics_panel as pp
 from mmd.ui import tool_main_widget as tw
 from mmd.ui.collapsible_section import CollapsibleSection
-from mmd.ui.physics_controls import (
+from mmd.ui.physics_panel import (
     BODY_DRAW_MODE_LABELS,
     JOINT_DRAW_MODE_LABELS,
-)
-from mmd.ui.physics_panel import (
     AxisEdit,
     AxisMotion,
     Grouping,
@@ -492,7 +490,7 @@ class TestSelection(_PanelTestBase):
         self._select(0, 0)
         text = " ".join(_labels(self.panel.inspector))
         self.assertIn("hip", text)
-        from mmd.ui.physics_controls import ScalarControl
+        from mmd.ui.physics_panel import ScalarControl
 
         self.assertEqual(
             self.panel.inspector.findChild(ScalarControl, "Mass").field.value(), 1.5
@@ -1087,7 +1085,7 @@ class TestLayout(_PanelTestBase):
 
 class TestNumericPrecision(_PanelTestBase):
     def test_restitution_slider_and_legacy_values(self) -> None:
-        from mmd.ui.physics_controls import ScalarControl
+        from mmd.ui.physics_panel import ScalarControl
 
         for initial in (0.0, -0.25, 1.5):
             edits = []
@@ -1109,7 +1107,7 @@ class TestNumericPrecision(_PanelTestBase):
             self.assertEqual(control._high, 1.0)
 
     def test_display_edit_and_focus_preserve_precision(self) -> None:
-        from mmd.ui.physics_controls import ScalarControl
+        from mmd.ui.physics_panel import ScalarControl
 
         for language in (
             QtCore.QLocale.Language.English,
@@ -1145,7 +1143,7 @@ class TestNumericPrecision(_PanelTestBase):
                 control.hide()
 
     def test_numeric_fields_accept_either_decimal_separator(self) -> None:
-        from mmd.ui.physics_controls import ScalarControl
+        from mmd.ui.physics_panel import ScalarControl
 
         self.panel.show()
         for language in (
@@ -1177,7 +1175,7 @@ class TestNumericPrecision(_PanelTestBase):
                     control.hide()
 
     def test_editing_one_vector_axis_preserves_the_other_axes(self) -> None:
-        from mmd.ui.physics_controls import attribute_control
+        from mmd.ui.physics_panel import attribute_control
 
         edits = []
         values = (0.41768123456789, 1.02750012345, 1e-20)
@@ -1333,7 +1331,7 @@ class TestInspectorStyle(_PanelTestBase):
         self.assertTrue(all(not isValid(widget) for widget in old_widgets))
 
     def test_typed_editors_emit_scene_attributes(self) -> None:
-        from mmd.ui.physics_controls import CollisionMaskControl, ScalarControl
+        from mmd.ui.physics_panel import CollisionMaskControl, ScalarControl
 
         self.panel.syncSelection([self.body.node])
         inspector = self.panel.inspector
@@ -1464,12 +1462,14 @@ class TestInspectorStyle(_PanelTestBase):
             motion_settings=json.dumps(
                 {
                     "preset": "Welded",
-                    "limits": [
-                        joint.linear_min,
-                        joint.linear_max,
-                        joint.angular_min,
-                        joint.angular_max,
-                    ],
+                    "limits": {
+                        "Custom": [
+                            joint.linear_min,
+                            joint.linear_max,
+                            joint.angular_min,
+                            joint.angular_max,
+                        ]
+                    },
                 }
             ),
         )
@@ -1611,7 +1611,7 @@ class TestInspectorStyle(_PanelTestBase):
         self.assertTrue(inspector._header.isVisible())
 
     def test_slider_drag_commits_only_on_release(self) -> None:
-        from mmd.ui.physics_controls import ScalarControl
+        from mmd.ui.physics_panel import ScalarControl
 
         self.panel.syncSelection([self.body.node])
         inspector = self.panel.inspector
@@ -1626,7 +1626,7 @@ class TestInspectorStyle(_PanelTestBase):
         self.assertEqual(edits, [(self.body.node, "bodyMass", 3.0)])
 
     def test_group_color_matches_viewport_state(self) -> None:
-        from mmd.ui.physics_controls import group_color
+        from mmd.ui.physics_panel import group_color
 
         active = replace(self.body, group=4, physics_mode=1)
         self.assertEqual(group_color(4, active), QtGui.QColor.fromRgbF(0.7, 0.25, 0.7))
@@ -1699,7 +1699,7 @@ class TestToolWidgetWiring(unittest.TestCase):
         self,
     ) -> None:
         from mmd import plugin
-        from mmd.ui.physics_controls import ScalarControl
+        from mmd.ui.physics_panel import ScalarControl
 
         host = QtWidgets.QWidget()
         self.addCleanup(_dispose, host)
@@ -1754,7 +1754,7 @@ class TestToolWidgetWiring(unittest.TestCase):
                 write.assert_called_once_with(f"|body.{attr}", *args, **kwargs)
 
     def test_successful_edit_keeps_controls_scroll_and_tree_in_place(self) -> None:
-        from mmd.ui.physics_controls import ScalarControl
+        from mmd.ui.physics_panel import ScalarControl
 
         widget = self._make_widget()
         body = _body(0, "hip")
