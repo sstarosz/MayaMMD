@@ -746,6 +746,53 @@ def _edit_preset(
         )
 
 
+def _switch_range(
+    settings: dict,
+    key: str,
+    bounds: tuple[float, float],
+    kinds: tuple[RangeKind, RangeKind],
+    *,
+    angular: bool,
+) -> tuple[float, float]:
+    """Save an axis's bounds under its old mode and return those of its new mode.
+
+    Angular bounds are in radians. The default applies when the axis has no
+    usable saved bounds for the new mode.
+    """
+    old, new = kinds
+    ranges = settings.get("ranges")
+    if not isinstance(ranges, dict):
+        ranges = {}
+    if all(math.isfinite(value) for value in bounds):
+        ranges[f"{key} {old.value}"] = list(bounds)
+        settings["ranges"] = ranges
+
+    saved = ranges.get(f"{key} {new.value}")
+    if (
+        isinstance(saved, list)
+        and len(saved) == 2
+        and all(type(value) in (float, int) for value in saved)
+        and all(abs(value) <= BULLET_MAX_VALUE for value in saved)
+        and describe_axis(saved[0], saved[1], 0.0, angular).kind is new
+    ):
+        return saved[0], saved[1]
+    if new is RangeKind.FIXED:
+        return 0.0, 0.0
+    if new is RangeKind.FREE:
+        return 1.0, -1.0
+    endpoint = math.pi / 6 if angular else 1.0
+    return -endpoint, endpoint
+
+
+def _move_limit(
+    lower: float, upper: float, value: float, *, edits_lower: bool
+) -> tuple[float, float]:
+    """Set one limit. If it reaches the other, move both and keep the width."""
+    if edits_lower:
+        return value, upper + (value - lower) if value >= upper else upper
+    return lower + (value - upper) if value <= lower else lower, value
+
+
 def _edit_axis(
     joint: JointInfo, edit: AxisEdit, settings: dict, vectors: dict[str, list[float]]
 ) -> None:
@@ -764,6 +811,7 @@ def _edit_axis(
         if not isinstance(edit.value, AxisMotion):
             raise ValueError("Invalid joint axis motion.")
         motion = edit.value
+        key = group + "XYZ"[axis]
         if motion.value == (kind, summary.spring):
             return
         if motion.kind is not kind:
@@ -772,19 +820,23 @@ def _edit_axis(
                 preset is not MotionPreset.CUSTOM and motion.kind is RangeKind.FIXED
             ):
                 raise ValueError("Switch to Custom to change which axes can move.")
-            if motion.kind is RangeKind.FIXED:
-                lower[axis] = upper[axis] = 0.0
-            elif motion.kind is RangeKind.FREE:
-                endpoint = _radians_to_scene(1.0, unit) if edit.angular else 1.0
-                lower[axis], upper[axis] = endpoint, -endpoint
-            else:
-                endpoint = _radians_to_scene(math.pi / 6, unit) if edit.angular else 1.0
-                lower[axis], upper[axis] = -endpoint, endpoint
+            low, high = lower[axis], upper[axis]
+            if edit.angular:
+                low, high = angle_to_radians(low, unit), angle_to_radians(high, unit)
+            low, high = _switch_range(
+                settings,
+                f"{preset.value} {key}",
+                (low, high),
+                (kind, motion.kind),
+                angular=edit.angular,
+            )
+            if edit.angular:
+                low, high = _radians_to_scene(low, unit), _radians_to_scene(high, unit)
+            lower[axis], upper[axis] = low, high
 
         saved = settings.get("springs")
         if not isinstance(saved, dict):
             saved = {}
-        key = group + "XYZ"[axis]
         if motion.spring and not has_effective_stiffness(stiffness[axis]):
             previous = saved.get(key, 1.0)
             stiffness[axis] = (
@@ -807,20 +859,25 @@ def _edit_axis(
             )
         if not isinstance(edit.value, (float, int)):
             raise ValueError("Enter a numeric joint limit.")
-        value = float(edit.value)
-        solver_value = angle_to_radians(value, unit) if edit.angular else value
-        if not abs(solver_value) <= BULLET_MAX_VALUE:
-            raise ValueError("The limit exceeds the solver's numeric range.")
-        (lower if edit.field == "lower" else upper)[axis] = value
-        low, high = lower[axis], upper[axis]
+        if kind is not RangeKind.LIMITED:
+            raise ValueError("Set the axis to Limited to edit its limits.")
+        low, high = _move_limit(
+            lower[axis],
+            upper[axis],
+            float(edit.value),
+            edits_lower=edit.field == "lower",
+        )
+        lower[axis], upper[axis] = low, high
         if edit.angular:
             low, high = angle_to_radians(low, unit), angle_to_radians(high, unit)
-        if (
-            kind is not RangeKind.LIMITED
-            or describe_axis(low, high, 0.0, edit.angular).kind is not RangeKind.LIMITED
-        ):
+        if not (abs(low) <= BULLET_MAX_VALUE and abs(high) <= BULLET_MAX_VALUE):
+            raise ValueError("The limit exceeds the solver's numeric range.")
+        if describe_axis(low, high, 0.0, edit.angular).kind is not RangeKind.LIMITED:
             raise ValueError(
-                "Limited axes need a lower bound below their upper bound after angle wrapping."
+                "The minimum must stay below the maximum after angles wrap to "
+                "±180°. To move the range, change the other limit first."
+                if edit.angular
+                else "The minimum must stay below the maximum."
             )
         return
 
@@ -1008,7 +1065,8 @@ class _JointMotionEditors:
                 combo.setToolTip(
                     f"{axis_name}: {current.label}. "
                     "Custom allows locking and unlocking individual axes. "
-                    "Selecting a spring restores its previous stiffness."
+                    "Each mode restores the axis's previous limits, and "
+                    "selecting a spring restores its previous stiffness."
                 )
 
             self._refreshers.append(refresh)
