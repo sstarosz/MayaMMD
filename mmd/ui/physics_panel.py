@@ -887,6 +887,13 @@ def _edit_axis(
         if not isinstance(edit.value, (float, int)):
             raise ValueError("Enter a numeric spring stiffness.")
         value = float(edit.value)
+        # A negative spring pushes away from rest. Imported ones are kept, but
+        # the panel does not create them.
+        if value <= 0.0:
+            raise ValueError(
+                "Enter a stiffness above zero. To turn the spring off, use the "
+                "axis's dropdown in the Freedom section."
+            )
         if not summary.spring or not has_effective_stiffness(value):
             raise ValueError(
                 "Enter a stiffness that is finite and nonzero at Bullet's precision."

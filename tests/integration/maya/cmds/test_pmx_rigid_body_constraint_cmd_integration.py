@@ -1031,12 +1031,13 @@ def test_joint_motion_axes_and_springs():
         edit_joint_motion(joint, MotionPreset.CUSTOM).freedom.angular[1].spring,
         "restored movable spring",
     )
-    try:
-        spring("stiffness", 1e-50)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("A stiffness that rounds to zero should be rejected.")
+    for invalid in (1e-50, 0.0, -5.0):
+        try:
+            spring("stiffness", invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Stiffness {invalid} should be rejected.")
     stiffness_plug = f"{joint}.jointAngularStiffness1"
     assert_eq(cmds.getAttr(stiffness_plug), 12.5, "invalid edit preserves stiffness")
     cmds.setAttr(stiffness_plug, 1e-50)
@@ -1049,6 +1050,13 @@ def test_joint_motion_axes_and_springs():
         spring("motion", AxisMotion.FREE_SPRING).angular_stiffness[1],
         12.5,
         "effective stiffness is restored",
+    )
+    cmds.setAttr(stiffness_plug, -5.0)
+    spring("motion", AxisMotion.FREE)
+    assert_eq(
+        spring("motion", AxisMotion.FREE_SPRING).angular_stiffness[1],
+        -5.0,
+        "an imported negative stiffness is kept",
     )
     return True
 

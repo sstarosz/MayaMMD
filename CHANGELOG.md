@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each axis, and switching an axis back to an earlier mode restores its limits.
   Entering a minimum above the maximum, or the reverse, moves both limits and
   keeps the range's width. Each axis dropdown also controls its spring. Turning
-  a spring off stores its stiffness for reuse.
+  a spring off stores its stiffness for reuse. New stiffness values must be
+  above zero; imported negative values are kept.
   The mouse wheel scrolls over editable fields, and numeric inputs accept a
   decimal dot or comma.
 
