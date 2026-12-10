@@ -1,4 +1,4 @@
-"""Unit tests for :mod:`mmd.maya.rigid_body_info`.
+"""Unit tests for :mod:`mmd.maya.model_context`.
 
 The scene is faked (see :class:`_FakeScene`) so ordering, attribute reads,
 connection resolution and the derived freedom / status models can be exercised
@@ -20,7 +20,7 @@ import unittest
 from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
-from mmd.maya import rigid_body_info as rbi
+from mmd.maya import model_context as rbi
 
 MODEL = "Miku"
 
@@ -291,7 +291,7 @@ class _FakeScene:
 
 class _PhysicsTestBase(unittest.TestCase):
     def setUp(self) -> None:
-        patcher = patch("mmd.maya.rigid_body_info.cmds")
+        patcher = patch("mmd.maya.model_context.cmds")
         self.cmds = patcher.start()
         self.addCleanup(patcher.stop)
 

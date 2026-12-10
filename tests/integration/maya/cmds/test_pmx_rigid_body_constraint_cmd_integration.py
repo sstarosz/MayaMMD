@@ -795,7 +795,7 @@ def test_joint_gallery_effective_modes():
 
 def test_joint_motion_presets():
     """Presets feed the native solver and restore a mixed custom configuration."""
-    from mmd.maya.rigid_body_info import RangeKind, read_joints
+    from mmd.maya.model_context import RangeKind, read_joints
     from mmd.ui.physics_panel import (
         AxisEdit,
         AxisMotion,
@@ -945,7 +945,7 @@ def test_joint_motion_axes_and_springs():
     """Axis edits use wrapped angles and spring toggles restore stiffness."""
     import math
 
-    from mmd.maya.rigid_body_info import RangeKind, read_joints
+    from mmd.maya.model_context import RangeKind, read_joints
     from mmd.ui.physics_panel import (
         AxisEdit,
         AxisMotion,

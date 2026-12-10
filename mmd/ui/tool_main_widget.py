@@ -15,7 +15,14 @@ from mmd.core.pmx_validate import validate_pmx_model
 from mmd.core.vmd_importer import parse_vmd_file
 from mmd.core.vpd_importer import parse_vpd_file
 from mmd.maya.maya_data_types import ResolvedModelData
-from mmd.maya.model_context import ModelContext
+from mmd.maya.model_context import (
+    DrawModeResult,
+    ModelContext,
+    PhysicsInfo,
+    apply_draw_mode,
+    physics_reference_target,
+    read_physics,
+)
 from mmd.maya.model_visibility import (
     PART_LABELS,
     apply_default_visibility,
@@ -25,13 +32,11 @@ from mmd.maya.model_visibility import (
     set_all_parts_visibility,
     set_part_visibility,
 )
-from mmd.maya.physics_draw_modes import DrawModeResult, apply_draw_mode
 from mmd.maya.pmx_model_utils import (
     discover_model_roots_in_scene,
     find_all_model_roots_from_selection,
     reset_model_to_bind_pose,
 )
-from mmd.maya.rigid_body_info import PhysicsInfo, physics_reference_target, read_physics
 
 log = logging.getLogger(__name__)
 from mmd.maya.pmx_scene_builder import build_pmx_scene
@@ -74,7 +79,12 @@ if _DEV_RELOAD and "mmd.maya.maya_data_types" in sys.modules:
     importlib.reload(sys.modules["mmd.maya.maya_data_types"])
 if _DEV_RELOAD and "mmd.maya.model_context" in sys.modules:
     importlib.reload(sys.modules["mmd.maya.model_context"])
-    from mmd.maya.model_context import ModelContext
+    from mmd.maya.model_context import (
+        ModelContext,
+        apply_draw_mode,
+        physics_reference_target,
+        read_physics,
+    )
 if _DEV_RELOAD and "mmd.maya.model_visibility" in sys.modules:
     importlib.reload(sys.modules["mmd.maya.model_visibility"])
     from mmd.maya.model_visibility import (
@@ -92,17 +102,9 @@ if _DEV_RELOAD and "mmd.ui.morph_tree_widget" in sys.modules:
 if _DEV_RELOAD and "mmd.ui.visibility_panel" in sys.modules:
     importlib.reload(sys.modules["mmd.ui.visibility_panel"])
     from mmd.ui.visibility_panel import VisibilityPanel
-if _DEV_RELOAD and "mmd.maya.rigid_body_info" in sys.modules:
-    importlib.reload(sys.modules["mmd.maya.rigid_body_info"])
-    from mmd.maya.rigid_body_info import read_physics
-if _DEV_RELOAD and "mmd.maya.physics_draw_modes" in sys.modules:
-    importlib.reload(sys.modules["mmd.maya.physics_draw_modes"])
-    from mmd.maya.physics_draw_modes import apply_draw_mode
 if _DEV_RELOAD and "mmd.ui.collapsible_section" in sys.modules:
     importlib.reload(sys.modules["mmd.ui.collapsible_section"])
     from mmd.ui.collapsible_section import CollapsibleSection
-if _DEV_RELOAD and "mmd.ui.physics_controls" in sys.modules:
-    importlib.reload(sys.modules["mmd.ui.physics_controls"])
 if _DEV_RELOAD and "mmd.ui.physics_panel" in sys.modules:
     importlib.reload(sys.modules["mmd.ui.physics_panel"])
     from mmd.ui.physics_panel import (

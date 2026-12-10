@@ -11,8 +11,8 @@ install_maya_stub(profile="headless")
 
 from maya import cmds
 
-from mmd.maya import physics_draw_modes as pdm
-from mmd.maya.rigid_body_info import JointInfo, PhysicsInfo, RigidBodyInfo
+from mmd.maya import model_context as pdm
+from mmd.maya.model_context import JointInfo, PhysicsInfo, RigidBodyInfo
 
 ROOT = "|Miku_Root"
 
